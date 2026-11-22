@@ -823,41 +823,59 @@ func firstNonEmpty(values ...string) string {
 	return ""
 }
 
-func DiscoverPVCHostPath(kubeletRoot, podUID, volumeName, pvcName string) (string, error) {
+// PVNameResolver 返回 PVC 当前绑定的 PV 名。kubelet 的 CSI/local 卷目录以
+// PV 名命名（kubernetes.io~csi/<PV 名>），用它做精确匹配可以不受同 Pod
+// 其他 CSI 卷挂载时序的影响。
+type PVNameResolver func(ctx context.Context, namespace, pvcName string) (string, error)
+
+// DiscoverPVCHostPath 定位 PVC 在 kubelet 卷目录中的宿主路径。
+// 匹配优先级：
+//  1. PVC 绑定的 PV 名：csi/local-volume 目录名即 PV 名，确定性匹配；
+//  2. 卷名/PVC 名的精确或包含匹配（静态 PV 名与 PVC 同名等场景）；
+//  3. 恰好只有一个 CSI 候选目录时的兜底（仅用于无法解析 PV 名的旧调用）。
+//
+// 已知 PV 名时不再做任何猜测：目标目录未出现一律视为"尚未挂载"，避免
+// 多 CSI 卷 Pod 因挂载时序错配到其他卷。
+func DiscoverPVCHostPath(kubeletRoot, podUID, volumeName, pvcName, pvName string) (string, error) {
 	podVolumeRoot := filepath.Join(kubeletRoot, "pods", podUID, "volumes")
 	pluginDirs, err := os.ReadDir(podVolumeRoot)
 	if err != nil {
 		return "", fmt.Errorf("read pod volume root %s: %w", podVolumeRoot, err)
 	}
-	var candidates []string
-	var fallbackCandidates []string
+	var pvCandidates, candidates, fallbackCandidates []string
 	for _, pluginDir := range pluginDirs {
-		matched, fallback := discoverPVCInPlugin(podVolumeRoot, pluginDir, volumeName, pvcName)
+		pv, matched, fallback := discoverPVCInPlugin(podVolumeRoot, pluginDir, volumeName, pvcName, pvName)
+		pvCandidates = append(pvCandidates, pv...)
 		candidates = append(candidates, matched...)
 		fallbackCandidates = append(fallbackCandidates, fallback...)
 	}
-	if len(candidates) == 0 {
-		if len(fallbackCandidates) == 1 {
-			return fallbackCandidates[0], nil
-		}
-		if len(fallbackCandidates) > 1 {
-			return "", fmt.Errorf("found %d PVC volume candidates but could not uniquely match volume %q pvc %q", len(fallbackCandidates), volumeName, pvcName)
-		}
+	if len(pvCandidates) > 0 {
+		return pvCandidates[0], nil
+	}
+	if pvName != "" {
 		return "", errors.New("PVC host path is not mounted yet")
 	}
-	return candidates[0], nil
+	if len(candidates) > 0 {
+		return candidates[0], nil
+	}
+	if len(fallbackCandidates) == 1 {
+		return fallbackCandidates[0], nil
+	}
+	if len(fallbackCandidates) > 1 {
+		return "", fmt.Errorf("found %d PVC volume candidates but could not uniquely match volume %q pvc %q", len(fallbackCandidates), volumeName, pvcName)
+	}
+	return "", errors.New("PVC host path is not mounted yet")
 }
 
-func discoverPVCInPlugin(podVolumeRoot string, pluginDir os.DirEntry, volumeName, pvcName string) ([]string, []string) {
+func discoverPVCInPlugin(podVolumeRoot string, pluginDir os.DirEntry, volumeName, pvcName, pvName string) (pvCandidates, matched, fallback []string) {
 	if !pluginDir.IsDir() {
-		return nil, nil
+		return nil, nil, nil
 	}
 	pluginPath := filepath.Join(podVolumeRoot, pluginDir.Name())
 	volumeDirs, err := os.ReadDir(pluginPath)
 	if err != nil {
-		return nil, nil
+		return nil, nil, nil
 	}
-	var matched, fallback []string
 	for _, volumeDir := range volumeDirs {
 		if !volumeDir.IsDir() {
 			continue
@@ -867,14 +885,18 @@ func discoverPVCInPlugin(podVolumeRoot string, pluginDir os.DirEntry, volumeName
 		if !mounted {
 			continue
 		}
-		if isLikelyPVCPlugin(pluginDir.Name()) {
-			fallback = append(fallback, mountPath)
+		likelyPVC := isLikelyPVCPlugin(pluginDir.Name())
+		if likelyPVC && pvName != "" && volumeDir.Name() == pvName {
+			pvCandidates = append(pvCandidates, mountPath)
 		}
 		if matchesVolumeName(volumeDir.Name(), volumeName, pvcName) {
 			matched = append(matched, mountPath)
 		}
+		if likelyPVC {
+			fallback = append(fallback, mountPath)
+		}
 	}
-	return matched, fallback
+	return pvCandidates, matched, fallback
 }
 
 func pvcMountPath(path string) (string, bool) {

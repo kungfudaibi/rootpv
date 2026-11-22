@@ -14,6 +14,7 @@ package node
 
 import (
 	"context"
+	"fmt"
 	"log"
 	"time"
 
@@ -40,13 +41,14 @@ func StartPodReconciler(ctx context.Context, nodeName, kubeletRoot string, manag
 
 	ticker := time.NewTicker(2 * time.Second)
 	defer ticker.Stop()
+	pvNames := newPVCResolver(client)
 	for {
 		if nodeName != "" && !capabilities.Disabled {
 			if err := PublishCapabilityLabels(ctx, client, nodeName, capabilities); err != nil {
 				log.Printf("publish rootpv node capabilities: %v", err)
 			}
 		}
-		reconcilePods(ctx, client, nodeName, kubeletRoot, manager)
+		reconcilePods(ctx, client, nodeName, kubeletRoot, manager, pvNames)
 		select {
 		case <-ctx.Done():
 			return
@@ -55,7 +57,7 @@ func StartPodReconciler(ctx context.Context, nodeName, kubeletRoot string, manag
 	}
 }
 
-func reconcilePods(ctx context.Context, client kubernetes.Interface, nodeName, kubeletRoot string, manager *rootfsd.Manager) {
+func reconcilePods(ctx context.Context, client kubernetes.Interface, nodeName, kubeletRoot string, manager *rootfsd.Manager, pvNames *pvcResolver) {
 	pods, err := client.CoreV1().Pods("").List(ctx, metav1.ListOptions{
 		FieldSelector: "spec.nodeName=" + nodeName,
 	})
@@ -72,7 +74,7 @@ func reconcilePods(ctx context.Context, client kubernetes.Interface, nodeName, k
 		if rootfsEnabled(pod) {
 			activeRootfsUIDs[string(pod.UID)] = struct{}{}
 		}
-		podRootfs, ok, err := PodRootfsFromPod(pod, kubeletRoot)
+		podRootfs, ok, err := PodRootfsFromPod(ctx, pod, kubeletRoot, pvNames.PVName)
 		if err != nil {
 			if rootfsEnabled(pod) {
 				log.Printf("pod %s/%s rootfs not ready: %v", pod.Namespace, pod.Name, err)
@@ -93,7 +95,10 @@ func reconcilePods(ctx context.Context, client kubernetes.Interface, nodeName, k
 	manager.PrunePods(activeRootfsUIDs)
 }
 
-func PodRootfsFromPod(pod *corev1.Pod, kubeletRoot string) (rootfsd.PodRootfs, bool, error) {
+// PodRootfsFromPod 从 Pod 对象推导 rootfs 注册信息。pvNames 为 nil 时保持
+// 旧的仅按名字匹配/单候选兜底行为（测试与兼容路径）；提供解析器时以
+// PVC 绑定的 PV 名做确定性匹配。
+func PodRootfsFromPod(ctx context.Context, pod *corev1.Pod, kubeletRoot string, pvNames rootfsd.PVNameResolver) (rootfsd.PodRootfs, bool, error) {
 	volumes := rootfs.PodPVCVolumes(pod)
 	specs, enabled, err := rootfs.ParsePodSpec(pod.Annotations, rootfs.PodContainerNames(pod), volumes)
 	if err != nil || !enabled {
@@ -104,7 +109,11 @@ func PodRootfsFromPod(pod *corev1.Pod, kubeletRoot string) (rootfsd.PodRootfs, b
 		if pvcHostPaths[spec.VolumeName] != "" {
 			continue
 		}
-		hostPath, err := rootfsd.DiscoverPVCHostPath(kubeletRoot, string(pod.UID), spec.VolumeName, spec.PVCName)
+		pvName, err := resolvePVName(ctx, pod.Namespace, spec.PVCName, pvNames)
+		if err != nil {
+			return rootfsd.PodRootfs{}, true, err
+		}
+		hostPath, err := rootfsd.DiscoverPVCHostPath(kubeletRoot, string(pod.UID), spec.VolumeName, spec.PVCName, pvName)
 		if err != nil {
 			return rootfsd.PodRootfs{}, true, err
 		}
@@ -119,6 +128,23 @@ func PodRootfsFromPod(pod *corev1.Pod, kubeletRoot string) (rootfsd.PodRootfs, b
 		PVCHostPaths: pvcHostPaths,
 		Specs:        specs,
 	}, true, nil
+}
+
+// resolvePVName 将 PVC 解析为绑定的 PV 名。解析失败或 PVC 尚未绑定时
+// 返回错误（fail closed）：宁可等待下一个 reconcile tick，也不带着
+// 未知 PV 名落入按猜测的兜底路径。
+func resolvePVName(ctx context.Context, namespace, pvcName string, pvNames rootfsd.PVNameResolver) (string, error) {
+	if pvNames == nil {
+		return "", nil
+	}
+	pvName, err := pvNames(ctx, namespace, pvcName)
+	if err != nil {
+		return "", fmt.Errorf("resolve pv name for pvc %s/%s: %w", namespace, pvcName, err)
+	}
+	if pvName == "" {
+		return "", fmt.Errorf("pvc %s/%s is not bound to a volume yet", namespace, pvcName)
+	}
+	return pvName, nil
 }
 
 func rootfsEnabled(pod *corev1.Pod) bool {

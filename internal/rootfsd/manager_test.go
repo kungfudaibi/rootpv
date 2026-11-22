@@ -907,7 +907,7 @@ func TestDiscoverPVCHostPathFindsKubeletVolumeMount(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	got, err := DiscoverPVCHostPath(tmp, "pod-uid-1", "rootfs-pvc", "gpu-dev-rootfs-pvc")
+	got, err := DiscoverPVCHostPath(tmp, "pod-uid-1", "rootfs-pvc", "gpu-dev-rootfs-pvc", "")
 	if err != nil {
 		t.Fatalf("DiscoverPVCHostPath: %v", err)
 	}
@@ -923,7 +923,7 @@ func TestDiscoverPVCHostPathFindsLocalPVVolumeDir(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	got, err := DiscoverPVCHostPath(tmp, "pod-uid-1", "rootfs-pvc", "gpu-dev-rootfs-pvc")
+	got, err := DiscoverPVCHostPath(tmp, "pod-uid-1", "rootfs-pvc", "gpu-dev-rootfs-pvc", "")
 	if err != nil {
 		t.Fatalf("DiscoverPVCHostPath: %v", err)
 	}
@@ -941,7 +941,7 @@ func TestDiscoverPVCHostPathReportsAmbiguousFallbackCandidates(t *testing.T) {
 		}
 	}
 
-	_, err := DiscoverPVCHostPath(tmp, "pod-uid-1", "rootfs-pvc", "rootfs-claim")
+	_, err := DiscoverPVCHostPath(tmp, "pod-uid-1", "rootfs-pvc", "rootfs-claim", "")
 	if err == nil || !strings.Contains(err.Error(), "found 2 PVC volume candidates") {
 		t.Fatalf("expected ambiguous fallback error, got %v", err)
 	}
@@ -954,9 +954,41 @@ func TestDiscoverPVCHostPathIgnoresNonPVCPluginFallbacks(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	_, err := DiscoverPVCHostPath(tmp, "pod-uid-1", "rootfs-pvc", "rootfs-claim")
+	_, err := DiscoverPVCHostPath(tmp, "pod-uid-1", "rootfs-pvc", "rootfs-claim", "")
 	if err == nil || !strings.Contains(err.Error(), "PVC host path is not mounted yet") {
 		t.Fatalf("expected not mounted error, got %v", err)
+	}
+}
+
+func TestDiscoverPVCHostPathPrefersBoundPVName(t *testing.T) {
+	tmp := t.TempDir()
+	sysdiskMount := filepath.Join(tmp, "pods", "pod-uid-1", "volumes", "kubernetes.io~csi", "pvc-11111111-2222-3333-4444-555555555555", "mount")
+	dataMount := filepath.Join(tmp, "pods", "pod-uid-1", "volumes", "kubernetes.io~csi", "pvc-99999999-8888-7777-6666-555555555555", "mount")
+	for _, dir := range []string{sysdiskMount, dataMount} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	got, err := DiscoverPVCHostPath(tmp, "pod-uid-1", "sysdisk-vol", "sysdisk-claim", "pvc-11111111-2222-3333-4444-555555555555")
+	if err != nil {
+		t.Fatalf("DiscoverPVCHostPath: %v", err)
+	}
+	if got != sysdiskMount {
+		t.Fatalf("expected bound PV mount, got %q want %q", got, sysdiskMount)
+	}
+}
+
+func TestDiscoverPVCHostPathWaitsForBoundPVMount(t *testing.T) {
+	tmp := t.TempDir()
+	dataMount := filepath.Join(tmp, "pods", "pod-uid-1", "volumes", "kubernetes.io~csi", "pvc-99999999-8888-7777-6666-555555555555", "mount")
+	if err := os.MkdirAll(dataMount, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	_, err := DiscoverPVCHostPath(tmp, "pod-uid-1", "sysdisk-vol", "sysdisk-claim", "pvc-11111111-2222-3333-4444-555555555555")
+	if err == nil || !strings.Contains(err.Error(), "PVC host path is not mounted yet") {
+		t.Fatalf("expected not mounted error while target PV is pending, got %v", err)
 	}
 }
 
