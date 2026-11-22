@@ -58,6 +58,7 @@ func StartPodReconciler(ctx context.Context, nodeName, kubeletRoot string, manag
 }
 
 func reconcilePods(ctx context.Context, client kubernetes.Interface, nodeName, kubeletRoot string, manager *rootfsd.Manager, pvNames *pvcResolver) {
+	pvNames.Sweep()
 	pods, err := client.CoreV1().Pods("").List(ctx, metav1.ListOptions{
 		FieldSelector: "spec.nodeName=" + nodeName,
 	})

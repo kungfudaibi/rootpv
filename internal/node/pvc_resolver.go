@@ -26,6 +26,12 @@ import (
 // PVC→PV 绑定在声明生命周期内稳定，短 TTL 缓存避免 2 秒一次的 reconcile
 // 反复查询 API server；未绑定的结果不缓存，绑定完成后下一个 tick 即可
 // 观察到，API 错误同样不缓存（fail closed 由调用方处理）。
+//
+// 缓存以 namespace/name 为键：PVC 删除重建/换绑同名声明时，旧条目会在
+// 至多一个 TTL 窗口内返回陈旧 PV 名——此时目标目录匹配失败只会表现为
+// "尚未挂载"等待重试（fail safe），TTL 过期后自愈。过期条目在访问时
+// 即时淘汰，并由 reconcile 循环调用 Sweep 周期清理，避免长期运行的
+// 节点上随历史 PVC 无限增长。
 type pvcResolver struct {
 	client kubernetes.Interface
 	ttl    time.Duration
@@ -69,7 +75,11 @@ func (r *pvcResolver) cached(key string) (string, bool) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	entry, ok := r.entries[key]
-	if !ok || time.Now().After(entry.expires) {
+	if !ok {
+		return "", false
+	}
+	if time.Now().After(entry.expires) {
+		delete(r.entries, key)
 		return "", false
 	}
 	return entry.pvName, true
@@ -79,4 +89,17 @@ func (r *pvcResolver) store(key, pvName string) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.entries[key] = pvcEntry{pvName: pvName, expires: time.Now().Add(r.ttl)}
+}
+
+// Sweep 清理已过期的缓存条目，由周期性 reconcile 循环调用，防止缓存随
+// 历史 PVC 无限增长。
+func (r *pvcResolver) Sweep() {
+	now := time.Now()
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for key, entry := range r.entries {
+		if now.After(entry.expires) {
+			delete(r.entries, key)
+		}
+	}
 }
