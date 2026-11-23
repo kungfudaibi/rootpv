@@ -16,13 +16,16 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/kubernetes/fake"
 
 	"gitcode.com/openFuyao/rootpv/internal/rootfs"
+	"gitcode.com/openFuyao/rootpv/internal/rootfsd"
 )
 
 func TestPodRootfsFromPodBuildsRootfsRegistration(t *testing.T) {
@@ -101,11 +104,7 @@ func TestPodRootfsFromPodMatchesBoundPVWithMultipleCSIVolumes(t *testing.T) {
 	tmp := t.TempDir()
 	sysdiskMount := filepath.Join(tmp, "pods", "pod-uid-2", "volumes", "kubernetes.io~csi", "pvc-11111111-2222-3333-4444-555555555555", "mount")
 	dataMount := filepath.Join(tmp, "pods", "pod-uid-2", "volumes", "kubernetes.io~csi", "pvc-99999999-8888-7777-6666-555555555555", "mount")
-	for _, dir := range []string{sysdiskMount, dataMount} {
-		if err := os.MkdirAll(dir, 0o755); err != nil {
-			t.Fatal(err)
-		}
-	}
+	mustMkdirAll(t, sysdiskMount, dataMount)
 	pod := &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      "gc-inst-1",
@@ -131,23 +130,15 @@ func TestPodRootfsFromPodMatchesBoundPVWithMultipleCSIVolumes(t *testing.T) {
 			Containers: []corev1.Container{{Name: "gpu"}},
 		},
 	}
-	pvNames := func(ctx context.Context, namespace, pvcName string) (string, error) {
-		if pvcName == "sysdisk-claim" {
-			return "pvc-11111111-2222-3333-4444-555555555555", nil
-		}
-		return "pvc-99999999-8888-7777-6666-555555555555", nil
+	pvNames := func(ctx context.Context, podUID, namespace, pvcName string) (string, error) {
+		return map[string]string{
+			"sysdisk-claim": "pvc-11111111-2222-3333-4444-555555555555",
+			"data-claim":    "pvc-99999999-8888-7777-6666-555555555555",
+		}[pvcName], nil
 	}
 
-	got, ok, err := PodRootfsFromPod(context.Background(), pod, tmp, pvNames)
-	if err != nil {
-		t.Fatalf("PodRootfsFromPod: %v", err)
-	}
-	if !ok {
-		t.Fatalf("expected enabled pod")
-	}
-	if got.PVCHostPaths["sysdisk"] != sysdiskMount {
-		t.Fatalf("expected sysdisk host path %q, got %q", sysdiskMount, got.PVCHostPaths["sysdisk"])
-	}
+	got := mustPodRootfs(t, context.Background(), pod, tmp, pvNames)
+	requirePVCHostPath(t, got, "sysdisk", sysdiskMount)
 }
 
 func TestPodRootfsFromPodFailsClosedOnUnboundPVC(t *testing.T) {
@@ -173,12 +164,99 @@ func TestPodRootfsFromPodFailsClosedOnUnboundPVC(t *testing.T) {
 			Containers: []corev1.Container{{Name: "gpu"}},
 		},
 	}
-	pvNames := func(ctx context.Context, namespace, pvcName string) (string, error) {
+	pvNames := func(ctx context.Context, podUID, namespace, pvcName string) (string, error) {
 		return "", nil
 	}
 
 	_, _, err := PodRootfsFromPod(context.Background(), pod, t.TempDir(), pvNames)
 	if err == nil {
 		t.Fatal("expected unbound PVC to fail closed instead of guessing a fallback path")
+	}
+}
+
+func TestPodRootfsFromPodResolvesFreshBindingForRecreatedPVC(t *testing.T) {
+	ctx := context.Background()
+	kubeletRoot := t.TempDir()
+	oldPodMount := filepath.Join(kubeletRoot, "pods", "pod-old", "volumes", "kubernetes.io~csi", "pv-a", "mount")
+	newPodStaleMount := filepath.Join(kubeletRoot, "pods", "pod-new", "volumes", "kubernetes.io~csi", "pv-a", "mount")
+	newPodBoundMount := filepath.Join(kubeletRoot, "pods", "pod-new", "volumes", "kubernetes.io~csi", "pv-b", "mount")
+	mustMkdirAll(t, oldPodMount, newPodStaleMount)
+
+	client := fake.NewSimpleClientset(testSysdiskPVC("pvc-uid-a", "pv-a"))
+	resolver := newPVCResolver(client)
+
+	oldPod := rootfsPodForTest("gpu-cloud", "gc-inst-old", "pod-old")
+	oldRootfs := mustPodRootfs(t, ctx, oldPod, kubeletRoot, resolver.PVName)
+	requirePVCHostPath(t, oldRootfs, "sysdisk", oldPodMount)
+
+	// 同名 PVC 删除重建并换绑到 pv-b，新 Pod UID 不应命中旧 Pod 的缓存。
+	if _, err := client.CoreV1().PersistentVolumeClaims("gpu-cloud").Update(ctx, testSysdiskPVC("pvc-uid-b", "pv-b"), metav1.UpdateOptions{}); err != nil {
+		t.Fatalf("update pvc binding: %v", err)
+	}
+	newPod := rootfsPodForTest("gpu-cloud", "gc-inst-new", "pod-new")
+
+	// 只挂载了旧 PV 时，新 Pod 必须等待重试，不能把旧卷误判为系统盘。
+	_, _, err := PodRootfsFromPod(ctx, newPod, kubeletRoot, resolver.PVName)
+	requireNotMounted(t, err)
+
+	mustMkdirAll(t, newPodBoundMount)
+	newRootfs := mustPodRootfs(t, ctx, newPod, kubeletRoot, resolver.PVName)
+	requirePVCHostPath(t, newRootfs, "sysdisk", newPodBoundMount)
+}
+
+func mustMkdirAll(t *testing.T, dirs ...string) {
+	t.Helper()
+	for _, dir := range dirs {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func mustPodRootfs(t *testing.T, ctx context.Context, pod *corev1.Pod, kubeletRoot string, pvNames rootfsd.PVNameResolver) rootfsd.PodRootfs {
+	t.Helper()
+	got, ok, err := PodRootfsFromPod(ctx, pod, kubeletRoot, pvNames)
+	if err != nil || !ok {
+		t.Fatalf("PodRootfsFromPod for pod %s/%s: ok=%v err=%v", pod.Namespace, pod.Name, ok, err)
+	}
+	return got
+}
+
+func requirePVCHostPath(t *testing.T, podRootfs rootfsd.PodRootfs, volumeName, want string) {
+	t.Helper()
+	if got := podRootfs.PVCHostPaths[volumeName]; got != want {
+		t.Fatalf("expected volume %q host path %q, got %q", volumeName, want, got)
+	}
+}
+
+func requireNotMounted(t *testing.T, err error) {
+	t.Helper()
+	if err == nil || !strings.Contains(err.Error(), "PVC host path is not mounted yet") {
+		t.Fatalf("expected pod to wait for the bound PV, got %v", err)
+	}
+}
+
+func rootfsPodForTest(namespace, name string, uid types.UID) *corev1.Pod {
+	return &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      name,
+			Namespace: namespace,
+			UID:       uid,
+			Annotations: map[string]string{
+				rootfs.AnnotationEnabled:   "true",
+				rootfs.AnnotationContainer: "gpu",
+				rootfs.AnnotationVolume:    "sysdisk",
+				rootfs.AnnotationPath:      "sysdisk/inst",
+			},
+		},
+		Spec: corev1.PodSpec{
+			Volumes: []corev1.Volume{{
+				Name: "sysdisk",
+				VolumeSource: corev1.VolumeSource{
+					PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: "sysdisk-claim"},
+				},
+			}},
+			Containers: []corev1.Container{{Name: "gpu"}},
+		},
 	}
 }

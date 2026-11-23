@@ -27,11 +27,11 @@ import (
 // 反复查询 API server；未绑定的结果不缓存，绑定完成后下一个 tick 即可
 // 观察到，API 错误同样不缓存（fail closed 由调用方处理）。
 //
-// 缓存以 namespace/name 为键：PVC 删除重建/换绑同名声明时，旧条目会在
-// 至多一个 TTL 窗口内返回陈旧 PV 名——此时目标目录匹配失败只会表现为
-// "尚未挂载"等待重试（fail safe），TTL 过期后自愈。过期条目在访问时
-// 即时淘汰，并由 reconcile 循环调用 Sweep 周期清理，避免长期运行的
-// 节点上随历史 PVC 无限增长。
+// 缓存以 (Pod UID, namespace, name) 为键：PVC 删除重建并换绑同名声明后，
+// 新 Pod 的 UID 不同，首次解析必然重新 GET，不会继承上一代 Pod 缓存的
+// 陈旧 PV 名。同一个 Pod 生命周期内 PVC→PV 绑定不可变，TTL 只用于降低
+// API 压力。过期条目在访问时即时淘汰，并由 reconcile 循环调用 Sweep
+// 周期清理，避免长期运行的节点上随历史 Pod/PVC 无限增长。
 type pvcResolver struct {
 	client kubernetes.Interface
 	ttl    time.Duration
@@ -54,14 +54,15 @@ func newPVCResolver(client kubernetes.Interface) *pvcResolver {
 }
 
 // PVName 返回 PVC 绑定的 PV 名；PVC 存在但尚未绑定时返回空串。
-func (r *pvcResolver) PVName(ctx context.Context, namespace, name string) (string, error) {
-	key := namespace + "/" + name
+// podUID 参与缓存键，确保同名 PVC 重建后新 Pod 不会复用旧 Pod 的绑定。
+func (r *pvcResolver) PVName(ctx context.Context, podUID, namespace, name string) (string, error) {
+	key := pvcCacheKey(podUID, namespace, name)
 	if pvName, ok := r.cached(key); ok {
 		return pvName, nil
 	}
 	pvc, err := r.client.CoreV1().PersistentVolumeClaims(namespace).Get(ctx, name, metav1.GetOptions{})
 	if err != nil {
-		return "", fmt.Errorf("get pvc %s: %w", key, err)
+		return "", fmt.Errorf("get pvc %s/%s: %w", namespace, name, err)
 	}
 	pvName := pvc.Spec.VolumeName
 	if pvName == "" {
@@ -69,6 +70,10 @@ func (r *pvcResolver) PVName(ctx context.Context, namespace, name string) (strin
 	}
 	r.store(key, pvName)
 	return pvName, nil
+}
+
+func pvcCacheKey(podUID, namespace, name string) string {
+	return podUID + "/" + namespace + "/" + name
 }
 
 func (r *pvcResolver) cached(key string) (string, bool) {

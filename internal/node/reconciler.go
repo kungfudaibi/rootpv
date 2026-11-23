@@ -28,27 +28,40 @@ import (
 )
 
 func StartPodReconciler(ctx context.Context, nodeName, kubeletRoot string, manager *rootfsd.Manager, capabilities CapabilityOptions) {
+	client, ok := newPodReconcilerClient()
+	if !ok {
+		return
+	}
+	reconciler := &podReconciler{
+		client:      client,
+		nodeName:    nodeName,
+		kubeletRoot: kubeletRoot,
+		manager:     manager,
+		pvNames:     newPVCResolver(client),
+	}
+	reconciler.run(ctx, capabilities)
+}
+
+func newPodReconcilerClient() (kubernetes.Interface, bool) {
 	cfg, err := rest.InClusterConfig()
 	if err != nil {
 		log.Printf("pod reconciler disabled: in-cluster config unavailable: %v", err)
-		return
+		return nil, false
 	}
 	client, err := kubernetes.NewForConfig(cfg)
 	if err != nil {
 		log.Printf("pod reconciler disabled: create Kubernetes client: %v", err)
-		return
+		return nil, false
 	}
+	return client, true
+}
 
+func (r *podReconciler) run(ctx context.Context, capabilities CapabilityOptions) {
 	ticker := time.NewTicker(2 * time.Second)
 	defer ticker.Stop()
-	pvNames := newPVCResolver(client)
 	for {
-		if nodeName != "" && !capabilities.Disabled {
-			if err := PublishCapabilityLabels(ctx, client, nodeName, capabilities); err != nil {
-				log.Printf("publish rootpv node capabilities: %v", err)
-			}
-		}
-		reconcilePods(ctx, client, nodeName, kubeletRoot, manager, pvNames)
+		publishNodeCapabilities(ctx, r.client, r.nodeName, capabilities)
+		r.reconcilePods(ctx)
 		select {
 		case <-ctx.Done():
 			return
@@ -57,10 +70,29 @@ func StartPodReconciler(ctx context.Context, nodeName, kubeletRoot string, manag
 	}
 }
 
-func reconcilePods(ctx context.Context, client kubernetes.Interface, nodeName, kubeletRoot string, manager *rootfsd.Manager, pvNames *pvcResolver) {
-	pvNames.Sweep()
-	pods, err := client.CoreV1().Pods("").List(ctx, metav1.ListOptions{
-		FieldSelector: "spec.nodeName=" + nodeName,
+func publishNodeCapabilities(ctx context.Context, client kubernetes.Interface, nodeName string, capabilities CapabilityOptions) {
+	if nodeName == "" || capabilities.Disabled {
+		return
+	}
+	if err := PublishCapabilityLabels(ctx, client, nodeName, capabilities); err != nil {
+		log.Printf("publish rootpv node capabilities: %v", err)
+	}
+}
+
+// podReconciler 持有周期性 Pod 同步所需的节点上下文，避免在函数间传递
+// 过多参数。
+type podReconciler struct {
+	client      kubernetes.Interface
+	nodeName    string
+	kubeletRoot string
+	manager     *rootfsd.Manager
+	pvNames     *pvcResolver
+}
+
+func (r *podReconciler) reconcilePods(ctx context.Context) {
+	r.pvNames.Sweep()
+	pods, err := r.client.CoreV1().Pods("").List(ctx, metav1.ListOptions{
+		FieldSelector: "spec.nodeName=" + r.nodeName,
 	})
 	if err != nil {
 		log.Printf("list local pods: %v", err)
@@ -68,32 +100,53 @@ func reconcilePods(ctx context.Context, client kubernetes.Interface, nodeName, k
 	}
 	activeRootfsUIDs := map[string]struct{}{}
 	for i := range pods.Items {
-		pod := &pods.Items[i]
-		if pod.Status.Phase == corev1.PodSucceeded || pod.Status.Phase == corev1.PodFailed {
-			continue
-		}
-		if rootfsEnabled(pod) {
-			activeRootfsUIDs[string(pod.UID)] = struct{}{}
-		}
-		podRootfs, ok, err := PodRootfsFromPod(ctx, pod, kubeletRoot, pvNames.PVName)
-		if err != nil {
-			if rootfsEnabled(pod) {
-				log.Printf("pod %s/%s rootfs not ready: %v", pod.Namespace, pod.Name, err)
-			}
-			continue
-		}
-		if !ok {
-			continue
-		}
-		if err := manager.RegisterPod(ctx, podRootfs); err != nil {
-			log.Printf("register pod %s/%s rootfs: %v", pod.Namespace, pod.Name, err)
-			continue
-		}
-		if err := manager.PreparePod(ctx, podRootfs.PodUID); err != nil {
-			log.Printf("prepare pod %s/%s rootfs: %v", pod.Namespace, pod.Name, err)
-		}
+		r.reconcilePod(ctx, &pods.Items[i], activeRootfsUIDs)
 	}
-	manager.PrunePods(activeRootfsUIDs)
+	r.manager.PrunePods(activeRootfsUIDs)
+}
+
+func (r *podReconciler) reconcilePod(ctx context.Context, pod *corev1.Pod, activeRootfsUIDs map[string]struct{}) {
+	if podCompleted(pod) {
+		return
+	}
+	enabled := rootfsEnabled(pod)
+	markActiveRootfs(activeRootfsUIDs, pod, enabled)
+	podRootfs, ok := r.podRootfs(ctx, pod, enabled)
+	if !ok {
+		return
+	}
+	r.registerPodRootfs(ctx, podRootfs)
+}
+
+func podCompleted(pod *corev1.Pod) bool {
+	return pod.Status.Phase == corev1.PodSucceeded || pod.Status.Phase == corev1.PodFailed
+}
+
+func markActiveRootfs(activeRootfsUIDs map[string]struct{}, pod *corev1.Pod, enabled bool) {
+	if enabled {
+		activeRootfsUIDs[string(pod.UID)] = struct{}{}
+	}
+}
+
+func (r *podReconciler) podRootfs(ctx context.Context, pod *corev1.Pod, enabled bool) (rootfsd.PodRootfs, bool) {
+	podRootfs, ok, err := PodRootfsFromPod(ctx, pod, r.kubeletRoot, r.pvNames.PVName)
+	if err != nil {
+		if enabled {
+			log.Printf("pod %s/%s rootfs not ready: %v", pod.Namespace, pod.Name, err)
+		}
+		return rootfsd.PodRootfs{}, false
+	}
+	return podRootfs, ok
+}
+
+func (r *podReconciler) registerPodRootfs(ctx context.Context, podRootfs rootfsd.PodRootfs) {
+	if err := r.manager.RegisterPod(ctx, podRootfs); err != nil {
+		log.Printf("register pod %s/%s rootfs: %v", podRootfs.Namespace, podRootfs.PodName, err)
+		return
+	}
+	if err := r.manager.PreparePod(ctx, podRootfs.PodUID); err != nil {
+		log.Printf("prepare pod %s/%s rootfs: %v", podRootfs.Namespace, podRootfs.PodName, err)
+	}
 }
 
 // PodRootfsFromPod 从 Pod 对象推导 rootfs 注册信息。pvNames 为 nil 时保持
@@ -105,20 +158,9 @@ func PodRootfsFromPod(ctx context.Context, pod *corev1.Pod, kubeletRoot string, 
 	if err != nil || !enabled {
 		return rootfsd.PodRootfs{}, enabled, err
 	}
-	pvcHostPaths := map[string]string{}
-	for _, spec := range specs {
-		if pvcHostPaths[spec.VolumeName] != "" {
-			continue
-		}
-		pvName, err := resolvePVName(ctx, pod.Namespace, spec.PVCName, pvNames)
-		if err != nil {
-			return rootfsd.PodRootfs{}, true, err
-		}
-		hostPath, err := rootfsd.DiscoverPVCHostPath(kubeletRoot, string(pod.UID), spec.VolumeName, spec.PVCName, pvName)
-		if err != nil {
-			return rootfsd.PodRootfs{}, true, err
-		}
-		pvcHostPaths[spec.VolumeName] = hostPath
+	pvcHostPaths, err := resolvePVCHostPaths(ctx, pod, kubeletRoot, specs, pvNames)
+	if err != nil {
+		return rootfsd.PodRootfs{}, true, err
 	}
 	return rootfsd.PodRootfs{
 		Namespace:    pod.Namespace,
@@ -131,19 +173,43 @@ func PodRootfsFromPod(ctx context.Context, pod *corev1.Pod, kubeletRoot string, 
 	}, true, nil
 }
 
-// resolvePVName 将 PVC 解析为绑定的 PV 名。解析失败或 PVC 尚未绑定时
-// 返回错误（fail closed）：宁可等待下一个 reconcile tick，也不带着
-// 未知 PV 名落入按猜测的兜底路径。
-func resolvePVName(ctx context.Context, namespace, pvcName string, pvNames rootfsd.PVNameResolver) (string, error) {
+func resolvePVCHostPaths(ctx context.Context, pod *corev1.Pod, kubeletRoot string, specs []rootfs.ContainerRootfsSpec, pvNames rootfsd.PVNameResolver) (map[string]string, error) {
+	pvcHostPaths := map[string]string{}
+	for _, spec := range specs {
+		if pvcHostPaths[spec.VolumeName] != "" {
+			continue
+		}
+		hostPath, err := resolvePVCHostPath(ctx, pod, kubeletRoot, spec, pvNames)
+		if err != nil {
+			return nil, err
+		}
+		pvcHostPaths[spec.VolumeName] = hostPath
+	}
+	return pvcHostPaths, nil
+}
+
+func resolvePVCHostPath(ctx context.Context, pod *corev1.Pod, kubeletRoot string, spec rootfs.ContainerRootfsSpec, pvNames rootfsd.PVNameResolver) (string, error) {
+	pvName, err := resolvePVName(ctx, pod, spec.PVCName, pvNames)
+	if err != nil {
+		return "", err
+	}
+	return rootfsd.DiscoverPVCHostPath(kubeletRoot, string(pod.UID), spec.VolumeName, spec.PVCName, pvName)
+}
+
+// resolvePVName 将 Pod 挂载的 PVC 解析为绑定的 PV 名。解析失败或 PVC 尚未
+// 绑定时返回错误（fail closed）：宁可等待下一个 reconcile tick，也不带着
+// 未知 PV 名落入按猜测的兜底路径。Pod UID 会传给解析器，使同名 PVC 重建
+// 后新 Pod 首次解析就读取当前绑定，而不是复用旧 Pod 的缓存。
+func resolvePVName(ctx context.Context, pod *corev1.Pod, pvcName string, pvNames rootfsd.PVNameResolver) (string, error) {
 	if pvNames == nil {
 		return "", nil
 	}
-	pvName, err := pvNames(ctx, namespace, pvcName)
+	pvName, err := pvNames(ctx, string(pod.UID), pod.Namespace, pvcName)
 	if err != nil {
-		return "", fmt.Errorf("resolve pv name for pvc %s/%s: %w", namespace, pvcName, err)
+		return "", fmt.Errorf("resolve pv name for pvc %s/%s: %w", pod.Namespace, pvcName, err)
 	}
 	if pvName == "" {
-		return "", fmt.Errorf("pvc %s/%s is not bound to a volume yet", namespace, pvcName)
+		return "", fmt.Errorf("pvc %s/%s is not bound to a volume yet", pod.Namespace, pvcName)
 	}
 	return pvName, nil
 }

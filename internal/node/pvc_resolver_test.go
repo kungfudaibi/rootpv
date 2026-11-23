@@ -14,11 +14,13 @@ package node
 
 import (
 	"context"
+	"sync"
 	"testing"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes/fake"
 )
 
@@ -29,7 +31,7 @@ func TestPVCResolverReturnsBoundPVName(t *testing.T) {
 	})
 	resolver := newPVCResolver(client)
 
-	pvName, err := resolver.PVName(context.Background(), "gpu-cloud", "sysdisk-claim")
+	pvName, err := resolver.PVName(context.Background(), "pod-uid-1", "gpu-cloud", "sysdisk-claim")
 	if err != nil {
 		t.Fatalf("PVName: %v", err)
 	}
@@ -44,7 +46,7 @@ func TestPVCResolverDoesNotCacheUnboundClaims(t *testing.T) {
 	})
 	resolver := newPVCResolver(client)
 
-	pvName, err := resolver.PVName(context.Background(), "gpu-cloud", "sysdisk-claim")
+	pvName, err := resolver.PVName(context.Background(), "pod-uid-1", "gpu-cloud", "sysdisk-claim")
 	if err != nil {
 		t.Fatalf("PVName: %v", err)
 	}
@@ -58,19 +60,21 @@ func TestPVCResolverDoesNotCacheUnboundClaims(t *testing.T) {
 
 func TestPVCResolverEvictsExpiredEntries(t *testing.T) {
 	resolver := &pvcResolver{ttl: 10 * time.Millisecond, entries: make(map[string]pvcEntry)}
-	resolver.store("gpu-cloud/sysdisk-claim", "pvc-bound")
-	resolver.entries["gpu-cloud/stale-claim"] = pvcEntry{
+	freshKey := pvcCacheKey("pod-uid-1", "gpu-cloud", "sysdisk-claim")
+	staleKey := pvcCacheKey("pod-uid-1", "gpu-cloud", "stale-claim")
+	resolver.store(freshKey, "pvc-bound")
+	resolver.entries[staleKey] = pvcEntry{
 		pvName:  "pvc-stale",
 		expires: time.Now().Add(-time.Second),
 	}
 
-	if _, ok := resolver.cached("gpu-cloud/stale-claim"); ok {
+	if _, ok := resolver.cached(staleKey); ok {
 		t.Fatal("expired entry must not be served")
 	}
-	if _, ok := resolver.entries["gpu-cloud/stale-claim"]; ok {
+	if _, ok := resolver.entries[staleKey]; ok {
 		t.Fatal("expired entry must be deleted on access")
 	}
-	if _, ok := resolver.cached("gpu-cloud/sysdisk-claim"); !ok {
+	if _, ok := resolver.cached(freshKey); !ok {
 		t.Fatal("fresh entry must be served")
 	}
 
@@ -78,5 +82,94 @@ func TestPVCResolverEvictsExpiredEntries(t *testing.T) {
 	resolver.Sweep()
 	if len(resolver.entries) != 0 {
 		t.Fatalf("Sweep must remove expired entries, left: %v", resolver.entries)
+	}
+}
+
+func TestPVCResolverResolvesFreshBindingForNewPodUID(t *testing.T) {
+	ctx := context.Background()
+	client := fake.NewSimpleClientset(testSysdiskPVC("pvc-uid-a", "pv-a"))
+	resolver := newPVCResolver(client)
+
+	mustResolvePVName(t, resolver, "pod-old", "pv-a")
+
+	// 同名 PVC 删除重建并换绑到 pv-b；fake client 的 UID 也随之变化。
+	if _, err := client.CoreV1().PersistentVolumeClaims("gpu-cloud").Update(ctx, testSysdiskPVC("pvc-uid-b", "pv-b"), metav1.UpdateOptions{}); err != nil {
+		t.Fatalf("update pvc binding: %v", err)
+	}
+
+	// 旧 Pod UID 在 TTL 内继续命中自己的缓存（同一 Pod 生命周期内绑定不可变）。
+	mustResolvePVName(t, resolver, "pod-old", "pv-a")
+	// 新 Pod UID 首次解析必须重新 GET，立即得到新绑定 pv-b，而不是等待 TTL。
+	mustResolvePVName(t, resolver, "pod-new", "pv-b")
+}
+
+func TestPVCResolverDoesNotCacheLookupErrors(t *testing.T) {
+	ctx := context.Background()
+	client := fake.NewSimpleClientset()
+	resolver := newPVCResolver(client)
+
+	if _, err := resolver.PVName(ctx, "pod-uid-1", "gpu-cloud", "missing-claim"); err == nil {
+		t.Fatal("expected missing PVC to return an error")
+	}
+	requireEmptyCache(t, resolver)
+
+	if _, err := client.CoreV1().PersistentVolumeClaims("gpu-cloud").Create(ctx, testSysdiskPVC("pvc-uid-a", "pv-a"), metav1.CreateOptions{}); err != nil {
+		t.Fatalf("create pvc: %v", err)
+	}
+	mustResolvePVName(t, resolver, "pod-uid-1", "pv-a")
+}
+
+func mustResolvePVName(t *testing.T, resolver *pvcResolver, podUID, want string) {
+	t.Helper()
+	got, err := resolver.PVName(context.Background(), podUID, "gpu-cloud", "sysdisk-claim")
+	if err != nil {
+		t.Fatalf("PVName for pod %s: %v", podUID, err)
+	}
+	if got != want {
+		t.Fatalf("pod %s: expected PV %q, got %q", podUID, want, got)
+	}
+}
+
+func requireEmptyCache(t *testing.T, resolver *pvcResolver) {
+	t.Helper()
+	if len(resolver.entries) != 0 {
+		t.Fatalf("resolver cache must be empty, entries: %v", resolver.entries)
+	}
+}
+
+func TestPVCResolverConcurrentAccess(t *testing.T) {
+	ctx := context.Background()
+	client := fake.NewSimpleClientset(testSysdiskPVC("pvc-uid-a", "pv-a"))
+	resolver := newPVCResolver(client)
+
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			podUID := "pod-uid-" + string(rune('a'+i))
+			for j := 0; j < 32; j++ {
+				if pvName, err := resolver.PVName(ctx, podUID, "gpu-cloud", "sysdisk-claim"); err != nil {
+					t.Errorf("PVName: %v", err)
+					return
+				} else if pvName != "pv-a" {
+					t.Errorf("unexpected PV name %q", pvName)
+					return
+				}
+				resolver.Sweep()
+			}
+		}(i)
+	}
+	wg.Wait()
+}
+
+func testSysdiskPVC(uid types.UID, pvName string) *corev1.PersistentVolumeClaim {
+	return &corev1.PersistentVolumeClaim{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "sysdisk-claim",
+			Namespace: "gpu-cloud",
+			UID:       uid,
+		},
+		Spec: corev1.PersistentVolumeClaimSpec{VolumeName: pvName},
 	}
 }
