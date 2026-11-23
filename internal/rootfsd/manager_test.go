@@ -992,6 +992,90 @@ func TestDiscoverPVCHostPathWaitsForBoundPVMount(t *testing.T) {
 	}
 }
 
+func TestDiscoverPVCHostPathWaitsForCSIMountSubdirectory(t *testing.T) {
+	tmp := t.TempDir()
+	// kubelet 会先创建 PV 目录，再创建并挂载 mount 子目录；只有 PV 目录时不能
+	// 把它当作已挂载的系统盘路径。
+	volumeDir := filepath.Join(tmp, "pods", "pod-uid-1", "volumes", "kubernetes.io~csi", "pv-a")
+	if err := os.MkdirAll(volumeDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	_, err := DiscoverPVCHostPath(tmp, "pod-uid-1", "sysdisk-vol", "sysdisk-claim", "pv-a")
+	if err == nil || !strings.Contains(err.Error(), "PVC host path is not mounted yet") {
+		t.Fatalf("expected CSI mount subdirectory to be required, got %v", err)
+	}
+}
+
+func TestDiscoverPVCHostPathFindsBoundLocalPVName(t *testing.T) {
+	tmp := t.TempDir()
+	localMount := filepath.Join(tmp, "pods", "pod-uid-1", "volumes", "kubernetes.io~local-volume", "local-pv")
+	if err := os.MkdirAll(localMount, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	got, err := DiscoverPVCHostPath(tmp, "pod-uid-1", "sysdisk-vol", "sysdisk-claim", "local-pv")
+	if err != nil {
+		t.Fatalf("DiscoverPVCHostPath: %v", err)
+	}
+	if got != localMount {
+		t.Fatalf("expected local PV mount %q, got %q", localMount, got)
+	}
+}
+
+func TestDiscoverPVCHostPathPrefersLocalPVRootOverNestedMountDir(t *testing.T) {
+	tmp := t.TempDir()
+	localMount := filepath.Join(tmp, "pods", "pod-uid-1", "volumes", "kubernetes.io~local-volume", "local-pv")
+	nestedMount := filepath.Join(localMount, "mount")
+	if err := os.MkdirAll(nestedMount, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	got, err := DiscoverPVCHostPath(tmp, "pod-uid-1", "sysdisk-vol", "sysdisk-claim", "local-pv")
+	if err != nil {
+		t.Fatalf("DiscoverPVCHostPath: %v", err)
+	}
+	if got != localMount {
+		t.Fatalf("expected local PV root %q, got %q", localMount, got)
+	}
+}
+
+func TestDiscoverPVCHostPathIgnoresNonPVCPluginForPVName(t *testing.T) {
+	tmp := t.TempDir()
+	secretPath := filepath.Join(tmp, "pods", "pod-uid-1", "volumes", "kubernetes.io~secret", "pv-a")
+	if err := os.MkdirAll(secretPath, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	_, err := DiscoverPVCHostPath(tmp, "pod-uid-1", "sysdisk-vol", "sysdisk-claim", "pv-a")
+	if err == nil || !strings.Contains(err.Error(), "PVC host path is not mounted yet") {
+		t.Fatalf("expected non-PVC plugin to be ignored, got %v", err)
+	}
+}
+
+func TestDiscoverPVCHostPathSkipsNonDirectoryVolumeEntry(t *testing.T) {
+	tmp := t.TempDir()
+	pluginDir := filepath.Join(tmp, "pods", "pod-uid-1", "volumes", "kubernetes.io~csi")
+	if err := os.MkdirAll(pluginDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(pluginDir, "pv-a"), []byte("not a volume dir"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	_, err := DiscoverPVCHostPath(tmp, "pod-uid-1", "sysdisk-vol", "sysdisk-claim", "pv-a")
+	if err == nil || !strings.Contains(err.Error(), "PVC host path is not mounted yet") {
+		t.Fatalf("expected file entry to be ignored, got %v", err)
+	}
+}
+
+func TestDiscoverPVCHostPathReportsMissingPodVolumeRoot(t *testing.T) {
+	_, err := DiscoverPVCHostPath(t.TempDir(), "missing-pod", "sysdisk-vol", "sysdisk-claim", "pv-a")
+	if err == nil || !strings.Contains(err.Error(), "read pod volume root") {
+		t.Fatalf("expected missing pod volume root error, got %v", err)
+	}
+}
+
 func testPodRootfs(pvcHostPath string) PodRootfs {
 	return PodRootfs{
 		Namespace: "ai-dev",

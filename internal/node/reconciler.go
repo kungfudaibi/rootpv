@@ -79,13 +79,21 @@ func publishNodeCapabilities(ctx context.Context, client kubernetes.Interface, n
 	}
 }
 
+// podRootfsManager 是 reconciler 依赖的 rootfsd.Manager 子集，便于在
+// 单元测试中隔离注册、准备与清理行为。
+type podRootfsManager interface {
+	RegisterPod(ctx context.Context, pod rootfsd.PodRootfs) error
+	PreparePod(ctx context.Context, podUID string) error
+	PrunePods(activeUIDs map[string]struct{})
+}
+
 // podReconciler 持有周期性 Pod 同步所需的节点上下文，避免在函数间传递
 // 过多参数。
 type podReconciler struct {
 	client      kubernetes.Interface
 	nodeName    string
 	kubeletRoot string
-	manager     *rootfsd.Manager
+	manager     podRootfsManager
 	pvNames     *pvcResolver
 }
 

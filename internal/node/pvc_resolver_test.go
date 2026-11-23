@@ -103,6 +103,20 @@ func TestPVCResolverResolvesFreshBindingForNewPodUID(t *testing.T) {
 	mustResolvePVName(t, resolver, "pod-new", "pv-b")
 }
 
+func TestPVCResolverRefetchesAfterTTL(t *testing.T) {
+	ctx := context.Background()
+	client := fake.NewSimpleClientset(testSysdiskPVC("pvc-uid-a", "pv-a"))
+	resolver := newPVCResolver(client)
+	resolver.ttl = time.Millisecond
+	mustResolvePVName(t, resolver, "pod-uid-1", "pv-a")
+
+	if _, err := client.CoreV1().PersistentVolumeClaims("gpu-cloud").Update(ctx, testSysdiskPVC("pvc-uid-b", "pv-b"), metav1.UpdateOptions{}); err != nil {
+		t.Fatalf("update pvc binding: %v", err)
+	}
+	time.Sleep(5 * time.Millisecond)
+	mustResolvePVName(t, resolver, "pod-uid-1", "pv-b")
+}
+
 func TestPVCResolverDoesNotCacheLookupErrors(t *testing.T) {
 	ctx := context.Background()
 	client := fake.NewSimpleClientset()

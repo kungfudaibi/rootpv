@@ -913,16 +913,16 @@ func listedPVCVolumes(podVolumeRoot string, pluginDir os.DirEntry) []pvcVolume {
 	if err != nil {
 		return nil
 	}
-	return mountedPVCVolumes(pluginPath, volumeDirs)
+	return mountedPVCVolumes(pluginDir.Name(), pluginPath, volumeDirs)
 }
 
-func mountedPVCVolumes(pluginPath string, volumeDirs []os.DirEntry) []pvcVolume {
+func mountedPVCVolumes(pluginName, pluginPath string, volumeDirs []os.DirEntry) []pvcVolume {
 	volumes := make([]pvcVolume, 0, len(volumeDirs))
 	for _, volumeDir := range volumeDirs {
 		if !volumeDir.IsDir() {
 			continue
 		}
-		mountPath, mounted := pvcMountPath(filepath.Join(pluginPath, volumeDir.Name()))
+		mountPath, mounted := pvcMountPath(pluginName, filepath.Join(pluginPath, volumeDir.Name()))
 		if !mounted {
 			continue
 		}
@@ -931,13 +931,15 @@ func mountedPVCVolumes(pluginPath string, volumeDirs []os.DirEntry) []pvcVolume 
 	return volumes
 }
 
-func pvcMountPath(path string) (string, bool) {
-	mountPath := filepath.Join(path, "mount")
-	if isDirectory(mountPath) {
-		return mountPath, true
+// pvcMountPath 返回卷的实际挂载路径。CSI 卷的挂载点在 <PV 目录>/mount，
+// 只有 PV 目录而尚未出现 mount 子目录时仍是"未挂载"；local-volume 直接
+// 以 PV 目录作为挂载点，不能把用户数据里恰好名为 mount 的子目录当成挂载点。
+func pvcMountPath(pluginName, path string) (string, bool) {
+	if isLocalVolumePlugin(pluginName) {
+		return path, isDirectory(path)
 	}
-	if isDirectory(path) {
-		return path, true
+	if mountPath := filepath.Join(path, "mount"); isDirectory(mountPath) {
+		return mountPath, true
 	}
 	return "", false
 }
@@ -948,8 +950,11 @@ func isDirectory(path string) bool {
 }
 
 func isLikelyPVCPlugin(pluginName string) bool {
-	return strings.Contains(pluginName, "kubernetes.io~csi") ||
-		strings.Contains(pluginName, "kubernetes.io~local-volume")
+	return strings.Contains(pluginName, "kubernetes.io~csi") || isLocalVolumePlugin(pluginName)
+}
+
+func isLocalVolumePlugin(pluginName string) bool {
+	return strings.Contains(pluginName, "kubernetes.io~local-volume")
 }
 
 func matchesVolumeName(name, volumeName, pvcName string) bool {
