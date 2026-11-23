@@ -54,8 +54,12 @@ func newPVCResolver(client kubernetes.Interface) *pvcResolver {
 }
 
 // PVName 返回 PVC 绑定的 PV 名；PVC 存在但尚未绑定时返回空串。
-// podUID 参与缓存键，确保同名 PVC 重建后新 Pod 不会复用旧 Pod 的绑定。
+// podUID 参与缓存键，确保同名 PVC 重建后新 Pod 不会复用旧 Pod 的绑定；
+// 缺少 Pod UID 时无法安全缓存，直接 fail closed。
 func (r *pvcResolver) PVName(ctx context.Context, podUID, namespace, name string) (string, error) {
+	if podUID == "" {
+		return "", fmt.Errorf("resolve pvc %s/%s: pod UID is required", namespace, name)
+	}
 	key := pvcCacheKey(podUID, namespace, name)
 	if pvName, ok := r.cached(key); ok {
 		return pvName, nil

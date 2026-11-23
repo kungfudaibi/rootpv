@@ -14,6 +14,7 @@ package node
 
 import (
 	"context"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -117,6 +118,27 @@ func TestPVCResolverRefetchesAfterTTL(t *testing.T) {
 	mustResolvePVName(t, resolver, "pod-uid-1", "pv-b")
 }
 
+func TestPVCResolverKeepsNamespacesSeparate(t *testing.T) {
+	client := fake.NewSimpleClientset(
+		testPVC("gpu-cloud-a", "sysdisk-claim", "pvc-uid-a", "pv-a"),
+		testPVC("gpu-cloud-b", "sysdisk-claim", "pvc-uid-b", "pv-b"),
+	)
+	resolver := newPVCResolver(client)
+
+	mustResolvePVNameInNamespace(t, resolver, "pod-uid-1", "gpu-cloud-a", "sysdisk-claim", "pv-a")
+	mustResolvePVNameInNamespace(t, resolver, "pod-uid-1", "gpu-cloud-b", "sysdisk-claim", "pv-b")
+}
+
+func TestPVCResolverRejectsEmptyPodUID(t *testing.T) {
+	resolver := newPVCResolver(fake.NewSimpleClientset(testSysdiskPVC("pvc-uid-a", "pv-a")))
+
+	_, err := resolver.PVName(context.Background(), "", "gpu-cloud", "sysdisk-claim")
+	if err == nil || !strings.Contains(err.Error(), "pod UID is required") {
+		t.Fatalf("expected empty pod UID to fail closed, got %v", err)
+	}
+	requireEmptyCache(t, resolver)
+}
+
 func TestPVCResolverDoesNotCacheLookupErrors(t *testing.T) {
 	ctx := context.Background()
 	client := fake.NewSimpleClientset()
@@ -135,12 +157,17 @@ func TestPVCResolverDoesNotCacheLookupErrors(t *testing.T) {
 
 func mustResolvePVName(t *testing.T, resolver *pvcResolver, podUID, want string) {
 	t.Helper()
-	got, err := resolver.PVName(context.Background(), podUID, "gpu-cloud", "sysdisk-claim")
+	mustResolvePVNameInNamespace(t, resolver, podUID, "gpu-cloud", "sysdisk-claim", want)
+}
+
+func mustResolvePVNameInNamespace(t *testing.T, resolver *pvcResolver, podUID, namespace, name, want string) {
+	t.Helper()
+	got, err := resolver.PVName(context.Background(), podUID, namespace, name)
 	if err != nil {
-		t.Fatalf("PVName for pod %s: %v", podUID, err)
+		t.Fatalf("PVName for pod %s pvc %s/%s: %v", podUID, namespace, name, err)
 	}
 	if got != want {
-		t.Fatalf("pod %s: expected PV %q, got %q", podUID, want, got)
+		t.Fatalf("pod %s pvc %s/%s: expected PV %q, got %q", podUID, namespace, name, want, got)
 	}
 }
 
@@ -178,10 +205,14 @@ func TestPVCResolverConcurrentAccess(t *testing.T) {
 }
 
 func testSysdiskPVC(uid types.UID, pvName string) *corev1.PersistentVolumeClaim {
+	return testPVC("gpu-cloud", "sysdisk-claim", uid, pvName)
+}
+
+func testPVC(namespace, name string, uid types.UID, pvName string) *corev1.PersistentVolumeClaim {
 	return &corev1.PersistentVolumeClaim{
 		ObjectMeta: metav1.ObjectMeta{
-			Name:      "sysdisk-claim",
-			Namespace: "gpu-cloud",
+			Name:      name,
+			Namespace: namespace,
 			UID:       uid,
 		},
 		Spec: corev1.PersistentVolumeClaimSpec{VolumeName: pvName},

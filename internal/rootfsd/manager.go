@@ -826,13 +826,17 @@ func firstNonEmpty(values ...string) string {
 // PVNameResolver 返回 PVC 当前绑定的 PV 名。kubelet 的 CSI/local 卷目录以
 // PV 名命名（kubernetes.io~csi/<PV 名>），用它做精确匹配可以不受同 Pod
 // 其他 CSI 卷挂载时序的影响。podUID 用于让解析器按 Pod 生命周期隔离缓存。
+//
+// 当前只支持 CSI 与 local-volume 两种 PVC 后端；其他 PV 插件不在 RootPV
+// 存储支持范围内，解析到 PV 名后仍会按"尚未挂载"等待。
 type PVNameResolver func(ctx context.Context, podUID, namespace, pvcName string) (string, error)
 
 // DiscoverPVCHostPath 定位 PVC 在 kubelet 卷目录中的宿主路径。
 //
 // pvName 非空时只做确定性匹配：csi/local-volume 插件目录名即 PV 名，命中
 // kubernetes.io~csi/<PV 名> 或 kubernetes.io~local-volume/<PV 名>；未命中
-// 一律视为"尚未挂载"，避免多 CSI 卷 Pod 因挂载时序错配到其他卷。
+// 一律视为"尚未挂载"，避免多 CSI 卷 Pod 因挂载时序错配到其他卷。其他
+// PVC 后端不在支持范围内，同样返回"尚未挂载"。
 //
 // pvName 为空时（兼容无法解析 PV 名的旧调用）保留按卷名/PVC 名匹配，以及
 // 恰好只有一个 CSI 候选目录时的兜底。

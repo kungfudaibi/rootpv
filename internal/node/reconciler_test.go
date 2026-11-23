@@ -167,10 +167,14 @@ func TestPodRootfsFromPodFailsClosedOnUnboundPVC(t *testing.T) {
 	pvNames := func(ctx context.Context, podUID, namespace, pvcName string) (string, error) {
 		return "", nil
 	}
+	// 预置一个按旧逻辑可以命中的兜底目录，确保 fail closed 不是因为目录缺失。
+	kubeletRoot := t.TempDir()
+	fallbackMount := filepath.Join(kubeletRoot, "pods", "pod-uid-3", "volumes", "kubernetes.io~local-volume", "sysdisk")
+	mustMkdirAll(t, fallbackMount)
 
-	_, _, err := PodRootfsFromPod(context.Background(), pod, t.TempDir(), pvNames)
-	if err == nil {
-		t.Fatal("expected unbound PVC to fail closed instead of guessing a fallback path")
+	_, _, err := PodRootfsFromPod(context.Background(), pod, kubeletRoot, pvNames)
+	if err == nil || !strings.Contains(err.Error(), "is not bound to a volume yet") {
+		t.Fatalf("expected unbound PVC to fail closed before path discovery, got %v", err)
 	}
 }
 

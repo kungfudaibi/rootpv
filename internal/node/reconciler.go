@@ -28,6 +28,10 @@ import (
 )
 
 func StartPodReconciler(ctx context.Context, nodeName, kubeletRoot string, manager *rootfsd.Manager, capabilities CapabilityOptions) {
+	if nodeName == "" {
+		log.Printf("pod reconciler disabled: node name is empty")
+		return
+	}
 	client, ok := newPodReconcilerClient()
 	if !ok {
 		return
@@ -98,7 +102,13 @@ type podReconciler struct {
 }
 
 func (r *podReconciler) reconcilePods(ctx context.Context) {
-	r.pvNames.Sweep()
+	if r.nodeName == "" {
+		log.Printf("pod reconciler skipped: node name is empty")
+		return
+	}
+	if r.pvNames != nil {
+		r.pvNames.Sweep()
+	}
 	pods, err := r.client.CoreV1().Pods("").List(ctx, metav1.ListOptions{
 		FieldSelector: "spec.nodeName=" + r.nodeName,
 	})
@@ -137,7 +147,11 @@ func markActiveRootfs(activeRootfsUIDs map[string]struct{}, pod *corev1.Pod, ena
 }
 
 func (r *podReconciler) podRootfs(ctx context.Context, pod *corev1.Pod, enabled bool) (rootfsd.PodRootfs, bool) {
-	podRootfs, ok, err := PodRootfsFromPod(ctx, pod, r.kubeletRoot, r.pvNames.PVName)
+	var resolvePVName rootfsd.PVNameResolver
+	if r.pvNames != nil {
+		resolvePVName = r.pvNames.PVName
+	}
+	podRootfs, ok, err := PodRootfsFromPod(ctx, pod, r.kubeletRoot, resolvePVName)
 	if err != nil {
 		if enabled {
 			log.Printf("pod %s/%s rootfs not ready: %v", pod.Namespace, pod.Name, err)

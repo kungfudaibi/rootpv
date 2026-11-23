@@ -18,6 +18,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -26,6 +27,7 @@ import (
 	"k8s.io/client-go/kubernetes/fake"
 	ktesting "k8s.io/client-go/testing"
 
+	"gitcode.com/openFuyao/rootpv/internal/rootfs"
 	"gitcode.com/openFuyao/rootpv/internal/rootfsd"
 )
 
@@ -86,11 +88,14 @@ func TestReconcilePodsPrunesCompletedPods(t *testing.T) {
 
 func TestReconcilePodsKeepsRootfsPodWhenPVCDiscoveryFails(t *testing.T) {
 	ctx := context.Background()
+	kubeletRoot := t.TempDir()
 	pod := reconcilerPodFixture("pod-uid-1")
+	// 预置一个旧逻辑可命中的兜底目录，确保未注册确实来自 fail closed。
+	rootfsMountFor(t, kubeletRoot, "pod-uid-1", "pv-a")
 	client := fake.NewSimpleClientset(pod) // PVC 尚未创建，解析 fail closed。
 	manager := &fakePodManager{}
 
-	newTestPodReconciler(client, t.TempDir(), manager).reconcilePods(ctx)
+	newTestPodReconciler(client, kubeletRoot, manager).reconcilePods(ctx)
 
 	requireNoRegistration(t, manager)
 	requirePruneContains(t, manager, "pod-uid-1")
@@ -187,6 +192,76 @@ func testMountInfo(t *testing.T, mountPath string) string {
 		t.Fatal(err)
 	}
 	return mountInfo
+}
+
+func TestReconcilePodsKeepsRootfsPodOnInvalidConfig(t *testing.T) {
+	ctx := context.Background()
+	pod := reconcilerPodFixture("pod-uid-1")
+	pod.Annotations[rootfs.AnnotationSpec] = "{" // simple 与 advanced 配置冲突
+	client := fake.NewSimpleClientset(pod)
+	manager := &fakePodManager{}
+
+	newTestPodReconciler(client, t.TempDir(), manager).reconcilePods(ctx)
+
+	requireNoRegistration(t, manager)
+	requirePruneContains(t, manager, "pod-uid-1")
+}
+
+func TestReconcilePodsSkipsEmptyNodeName(t *testing.T) {
+	ctx := context.Background()
+	pod := reconcilerPodFixture("pod-uid-1")
+	client := fake.NewSimpleClientset(pod)
+	manager := &fakePodManager{}
+	reconciler := &podReconciler{
+		client:      client,
+		kubeletRoot: t.TempDir(),
+		manager:     manager,
+		pvNames:     newPVCResolver(client),
+	}
+
+	reconciler.reconcilePods(ctx)
+
+	requireNoRegistration(t, manager)
+	if len(manager.pruneSets) != 0 {
+		t.Fatalf("empty node name must not prune registrations, got %d prune calls", len(manager.pruneSets))
+	}
+}
+
+func TestReconcilePodsListsPodsForCurrentNode(t *testing.T) {
+	ctx := context.Background()
+	client := fake.NewSimpleClientset()
+	var selector string
+	client.PrependReactor("list", "pods", func(action ktesting.Action) (bool, runtime.Object, error) {
+		selector = action.(ktesting.ListAction).GetListRestrictions().Fields.String()
+		return false, nil, nil
+	})
+
+	newTestPodReconciler(client, t.TempDir(), &fakePodManager{}).reconcilePods(ctx)
+
+	if selector != "spec.nodeName=node-1" {
+		t.Fatalf("expected node-scoped pod list, got selector %q", selector)
+	}
+}
+
+func TestReconcilePodsSweepsExpiredResolverEntries(t *testing.T) {
+	ctx := context.Background()
+	client := fake.NewSimpleClientset()
+	resolver := newPVCResolver(client)
+	key := pvcCacheKey("pod-uid-1", "gpu-cloud", "sysdisk-claim")
+	resolver.entries[key] = pvcEntry{pvName: "pv-a", expires: time.Now().Add(-time.Second)}
+	reconciler := &podReconciler{
+		client:      client,
+		nodeName:    "node-1",
+		kubeletRoot: t.TempDir(),
+		manager:     &fakePodManager{},
+		pvNames:     resolver,
+	}
+
+	reconciler.reconcilePods(ctx)
+
+	if len(resolver.entries) != 0 {
+		t.Fatalf("reconcile must sweep expired resolver entries, left %v", resolver.entries)
+	}
 }
 
 func newTestPodReconciler(client kubernetes.Interface, kubeletRoot string, manager podRootfsManager) *podReconciler {
