@@ -188,7 +188,7 @@ func testMountInfo(t *testing.T, mountPath string) string {
 	t.Helper()
 	mountInfo := filepath.Join(t.TempDir(), "mountinfo")
 	line := "36 25 0:32 / " + mountPath + " rw,relatime - ext4 /dev/test rw\n"
-	if err := os.WriteFile(mountInfo, []byte(line), 0o644); err != nil {
+	if err := os.WriteFile(mountInfo, []byte(line), testFileMode); err != nil {
 		t.Fatal(err)
 	}
 	return mountInfo

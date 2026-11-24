@@ -74,7 +74,12 @@ func (r *podReconciler) run(ctx context.Context, capabilities CapabilityOptions)
 	}
 }
 
-func publishNodeCapabilities(ctx context.Context, client kubernetes.Interface, nodeName string, capabilities CapabilityOptions) {
+func publishNodeCapabilities(
+	ctx context.Context,
+	client kubernetes.Interface,
+	nodeName string,
+	capabilities CapabilityOptions,
+) {
 	if nodeName == "" || capabilities.Disabled {
 		return
 	}
@@ -141,9 +146,10 @@ func podCompleted(pod *corev1.Pod) bool {
 }
 
 func markActiveRootfs(activeRootfsUIDs map[string]struct{}, pod *corev1.Pod, enabled bool) {
-	if enabled {
-		activeRootfsUIDs[string(pod.UID)] = struct{}{}
+	if !enabled || activeRootfsUIDs == nil {
+		return
 	}
+	activeRootfsUIDs[string(pod.UID)] = struct{}{}
 }
 
 func (r *podReconciler) podRootfs(ctx context.Context, pod *corev1.Pod, enabled bool) (rootfsd.PodRootfs, bool) {
@@ -174,7 +180,12 @@ func (r *podReconciler) registerPodRootfs(ctx context.Context, podRootfs rootfsd
 // PodRootfsFromPod 从 Pod 对象推导 rootfs 注册信息。pvNames 为 nil 时保持
 // 旧的仅按名字匹配/单候选兜底行为（测试与兼容路径）；提供解析器时以
 // PVC 绑定的 PV 名做确定性匹配。
-func PodRootfsFromPod(ctx context.Context, pod *corev1.Pod, kubeletRoot string, pvNames rootfsd.PVNameResolver) (rootfsd.PodRootfs, bool, error) {
+func PodRootfsFromPod(
+	ctx context.Context,
+	pod *corev1.Pod,
+	kubeletRoot string,
+	pvNames rootfsd.PVNameResolver,
+) (rootfsd.PodRootfs, bool, error) {
 	volumes := rootfs.PodPVCVolumes(pod)
 	specs, enabled, err := rootfs.ParsePodSpec(pod.Annotations, rootfs.PodContainerNames(pod), volumes)
 	if err != nil || !enabled {
@@ -195,7 +206,13 @@ func PodRootfsFromPod(ctx context.Context, pod *corev1.Pod, kubeletRoot string, 
 	}, true, nil
 }
 
-func resolvePVCHostPaths(ctx context.Context, pod *corev1.Pod, kubeletRoot string, specs []rootfs.ContainerRootfsSpec, pvNames rootfsd.PVNameResolver) (map[string]string, error) {
+func resolvePVCHostPaths(
+	ctx context.Context,
+	pod *corev1.Pod,
+	kubeletRoot string,
+	specs []rootfs.ContainerRootfsSpec,
+	pvNames rootfsd.PVNameResolver,
+) (map[string]string, error) {
 	pvcHostPaths := map[string]string{}
 	for _, spec := range specs {
 		if pvcHostPaths[spec.VolumeName] != "" {
@@ -210,7 +227,13 @@ func resolvePVCHostPaths(ctx context.Context, pod *corev1.Pod, kubeletRoot strin
 	return pvcHostPaths, nil
 }
 
-func resolvePVCHostPath(ctx context.Context, pod *corev1.Pod, kubeletRoot string, spec rootfs.ContainerRootfsSpec, pvNames rootfsd.PVNameResolver) (string, error) {
+func resolvePVCHostPath(
+	ctx context.Context,
+	pod *corev1.Pod,
+	kubeletRoot string,
+	spec rootfs.ContainerRootfsSpec,
+	pvNames rootfsd.PVNameResolver,
+) (string, error) {
 	pvName, err := resolvePVName(ctx, pod, spec.PVCName, pvNames)
 	if err != nil {
 		return "", err
@@ -222,7 +245,12 @@ func resolvePVCHostPath(ctx context.Context, pod *corev1.Pod, kubeletRoot string
 // 绑定时返回错误（fail closed）：宁可等待下一个 reconcile tick，也不带着
 // 未知 PV 名落入按猜测的兜底路径。Pod UID 会传给解析器，使同名 PVC 重建
 // 后新 Pod 首次解析就读取当前绑定，而不是复用旧 Pod 的缓存。
-func resolvePVName(ctx context.Context, pod *corev1.Pod, pvcName string, pvNames rootfsd.PVNameResolver) (string, error) {
+func resolvePVName(
+	ctx context.Context,
+	pod *corev1.Pod,
+	pvcName string,
+	pvNames rootfsd.PVNameResolver,
+) (string, error) {
 	if pvNames == nil {
 		return "", nil
 	}

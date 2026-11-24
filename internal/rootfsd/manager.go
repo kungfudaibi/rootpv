@@ -869,12 +869,20 @@ func discoverPVCHostPathByPVName(podVolumeRoot string, pluginDirs []os.DirEntry,
 	return "", false
 }
 
-func discoverPVCHostPathByName(podVolumeRoot string, pluginDirs []os.DirEntry, volumeName, pvcName string) (string, error) {
+func discoverPVCHostPathByName(
+	podVolumeRoot string,
+	pluginDirs []os.DirEntry,
+	volumeName, pvcName string,
+) (string, error) {
 	candidates, fallbackCandidates := collectPVCVolumes(podVolumeRoot, pluginDirs, volumeName, pvcName)
 	return selectPVCMountPath(candidates, fallbackCandidates, volumeName, pvcName)
 }
 
-func collectPVCVolumes(podVolumeRoot string, pluginDirs []os.DirEntry, volumeName, pvcName string) (candidates, fallbackCandidates []string) {
+func collectPVCVolumes(
+	podVolumeRoot string,
+	pluginDirs []os.DirEntry,
+	volumeName, pvcName string,
+) (candidates, fallbackCandidates []string) {
 	for _, pluginDir := range pluginDirs {
 		likelyPVC := isLikelyPVCPlugin(pluginDir.Name())
 		for _, volume := range listedPVCVolumes(podVolumeRoot, pluginDir) {
@@ -897,7 +905,10 @@ func selectPVCMountPath(candidates, fallbackCandidates []string, volumeName, pvc
 		return fallbackCandidates[0], nil
 	}
 	if len(fallbackCandidates) > 1 {
-		return "", fmt.Errorf("found %d PVC volume candidates but could not uniquely match volume %q pvc %q", len(fallbackCandidates), volumeName, pvcName)
+		return "", fmt.Errorf(
+			"found %d PVC volume candidates but could not uniquely match volume %q pvc %q",
+			len(fallbackCandidates), volumeName, pvcName,
+		)
 	}
 	return "", errors.New("PVC host path is not mounted yet")
 }

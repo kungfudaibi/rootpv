@@ -22,7 +22,14 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/kubernetes/fake"
+)
+
+const (
+	testResolverTTL     = 10 * time.Millisecond
+	testResolverSweep   = 15 * time.Millisecond
+	testResolverRefetch = 5 * time.Millisecond
 )
 
 func TestPVCResolverReturnsBoundPVName(t *testing.T) {
@@ -60,7 +67,7 @@ func TestPVCResolverDoesNotCacheUnboundClaims(t *testing.T) {
 }
 
 func TestPVCResolverEvictsExpiredEntries(t *testing.T) {
-	resolver := &pvcResolver{ttl: 10 * time.Millisecond, entries: make(map[string]pvcEntry)}
+	resolver := &pvcResolver{ttl: testResolverTTL, entries: make(map[string]pvcEntry)}
 	freshKey := pvcCacheKey("pod-uid-1", "gpu-cloud", "sysdisk-claim")
 	staleKey := pvcCacheKey("pod-uid-1", "gpu-cloud", "stale-claim")
 	resolver.store(freshKey, "pvc-bound")
@@ -79,7 +86,7 @@ func TestPVCResolverEvictsExpiredEntries(t *testing.T) {
 		t.Fatal("fresh entry must be served")
 	}
 
-	time.Sleep(15 * time.Millisecond)
+	time.Sleep(testResolverSweep)
 	resolver.Sweep()
 	if len(resolver.entries) != 0 {
 		t.Fatalf("Sweep must remove expired entries, left: %v", resolver.entries)
@@ -94,9 +101,7 @@ func TestPVCResolverResolvesFreshBindingForNewPodUID(t *testing.T) {
 	mustResolvePVName(t, resolver, "pod-old", "pv-a")
 
 	// 同名 PVC 删除重建并换绑到 pv-b；fake client 的 UID 也随之变化。
-	if _, err := client.CoreV1().PersistentVolumeClaims("gpu-cloud").Update(ctx, testSysdiskPVC("pvc-uid-b", "pv-b"), metav1.UpdateOptions{}); err != nil {
-		t.Fatalf("update pvc binding: %v", err)
-	}
+	updateTestSysdiskPVC(ctx, t, client, "pvc-uid-b", "pv-b")
 
 	// 旧 Pod UID 在 TTL 内继续命中自己的缓存（同一 Pod 生命周期内绑定不可变）。
 	mustResolvePVName(t, resolver, "pod-old", "pv-a")
@@ -111,10 +116,8 @@ func TestPVCResolverRefetchesAfterTTL(t *testing.T) {
 	resolver.ttl = time.Millisecond
 	mustResolvePVName(t, resolver, "pod-uid-1", "pv-a")
 
-	if _, err := client.CoreV1().PersistentVolumeClaims("gpu-cloud").Update(ctx, testSysdiskPVC("pvc-uid-b", "pv-b"), metav1.UpdateOptions{}); err != nil {
-		t.Fatalf("update pvc binding: %v", err)
-	}
-	time.Sleep(5 * time.Millisecond)
+	updateTestSysdiskPVC(ctx, t, client, "pvc-uid-b", "pv-b")
+	time.Sleep(testResolverRefetch)
 	mustResolvePVName(t, resolver, "pod-uid-1", "pv-b")
 }
 
@@ -125,8 +128,8 @@ func TestPVCResolverKeepsNamespacesSeparate(t *testing.T) {
 	)
 	resolver := newPVCResolver(client)
 
-	mustResolvePVNameInNamespace(t, resolver, "pod-uid-1", "gpu-cloud-a", "sysdisk-claim", "pv-a")
-	mustResolvePVNameInNamespace(t, resolver, "pod-uid-1", "gpu-cloud-b", "sysdisk-claim", "pv-b")
+	mustResolvePVNameInNamespace(t, resolver, "gpu-cloud-a", "pv-a")
+	mustResolvePVNameInNamespace(t, resolver, "gpu-cloud-b", "pv-b")
 }
 
 func TestPVCResolverRejectsEmptyPodUID(t *testing.T) {
@@ -149,25 +152,28 @@ func TestPVCResolverDoesNotCacheLookupErrors(t *testing.T) {
 	}
 	requireEmptyCache(t, resolver)
 
-	if _, err := client.CoreV1().PersistentVolumeClaims("gpu-cloud").Create(ctx, testSysdiskPVC("pvc-uid-a", "pv-a"), metav1.CreateOptions{}); err != nil {
-		t.Fatalf("create pvc: %v", err)
-	}
+	createTestPVC(ctx, t, client, testSysdiskPVC("pvc-uid-a", "pv-a"))
 	mustResolvePVName(t, resolver, "pod-uid-1", "pv-a")
 }
 
 func mustResolvePVName(t *testing.T, resolver *pvcResolver, podUID, want string) {
 	t.Helper()
-	mustResolvePVNameInNamespace(t, resolver, podUID, "gpu-cloud", "sysdisk-claim", want)
+	lookupPVName(t, resolver, podUID, "gpu-cloud", want)
 }
 
-func mustResolvePVNameInNamespace(t *testing.T, resolver *pvcResolver, podUID, namespace, name, want string) {
+func mustResolvePVNameInNamespace(t *testing.T, resolver *pvcResolver, namespace, want string) {
 	t.Helper()
-	got, err := resolver.PVName(context.Background(), podUID, namespace, name)
+	lookupPVName(t, resolver, "pod-uid-1", namespace, want)
+}
+
+func lookupPVName(t *testing.T, resolver *pvcResolver, podUID, namespace, want string) {
+	t.Helper()
+	got, err := resolver.PVName(context.Background(), podUID, namespace, "sysdisk-claim")
 	if err != nil {
-		t.Fatalf("PVName for pod %s pvc %s/%s: %v", podUID, namespace, name, err)
+		t.Fatalf("PVName for pod %s pvc %s: %v", podUID, namespace, err)
 	}
 	if got != want {
-		t.Fatalf("pod %s pvc %s/%s: expected PV %q, got %q", podUID, namespace, name, want, got)
+		t.Fatalf("pod %s pvc %s: expected PV %q, got %q", podUID, namespace, want, got)
 	}
 }
 
@@ -202,6 +208,28 @@ func TestPVCResolverConcurrentAccess(t *testing.T) {
 		}(i)
 	}
 	wg.Wait()
+}
+
+func updateTestSysdiskPVC(
+	ctx context.Context,
+	t *testing.T,
+	client kubernetes.Interface,
+	uid types.UID,
+	pvName string,
+) {
+	t.Helper()
+	pvc := testSysdiskPVC(uid, pvName)
+	if _, err := client.CoreV1().PersistentVolumeClaims("gpu-cloud").Update(ctx, pvc, metav1.UpdateOptions{}); err != nil {
+		t.Fatalf("update pvc binding: %v", err)
+	}
+}
+
+func createTestPVC(ctx context.Context, t *testing.T, client kubernetes.Interface, pvc *corev1.PersistentVolumeClaim) {
+	t.Helper()
+	claims := client.CoreV1().PersistentVolumeClaims(pvc.Namespace)
+	if _, err := claims.Create(ctx, pvc, metav1.CreateOptions{}); err != nil {
+		t.Fatalf("create pvc: %v", err)
+	}
 }
 
 func testSysdiskPVC(uid types.UID, pvName string) *corev1.PersistentVolumeClaim {

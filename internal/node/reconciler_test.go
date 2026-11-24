@@ -28,10 +28,18 @@ import (
 	"gitcode.com/openFuyao/rootpv/internal/rootfsd"
 )
 
+const (
+	testDirMode  os.FileMode = 0o755
+	testFileMode os.FileMode = 0o644
+
+	testSysdiskPV = "pvc-11111111-2222-3333-4444-555555555555"
+	testDataPV    = "pvc-99999999-8888-7777-6666-555555555555"
+)
+
 func TestPodRootfsFromPodBuildsRootfsRegistration(t *testing.T) {
 	tmp := t.TempDir()
 	mountPath := filepath.Join(tmp, "pods", "pod-uid-1", "volumes", "kubernetes.io~local-volume", "rootfs-pvc")
-	if err := os.MkdirAll(mountPath, 0o755); err != nil {
+	if err := os.MkdirAll(mountPath, testDirMode); err != nil {
 		t.Fatal(err)
 	}
 	pod := &corev1.Pod{
@@ -102,9 +110,8 @@ func TestRootfsEnabledAcceptsWrapperMarker(t *testing.T) {
 
 func TestPodRootfsFromPodMatchesBoundPVWithMultipleCSIVolumes(t *testing.T) {
 	tmp := t.TempDir()
-	sysdiskMount := filepath.Join(tmp, "pods", "pod-uid-2", "volumes", "kubernetes.io~csi", "pvc-11111111-2222-3333-4444-555555555555", "mount")
-	dataMount := filepath.Join(tmp, "pods", "pod-uid-2", "volumes", "kubernetes.io~csi", "pvc-99999999-8888-7777-6666-555555555555", "mount")
-	mustMkdirAll(t, sysdiskMount, dataMount)
+	sysdiskMount := rootfsMountFor(t, tmp, "pod-uid-2", testSysdiskPV)
+	rootfsMountFor(t, tmp, "pod-uid-2", testDataPV)
 	pod := &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      "gc-inst-1",
@@ -132,8 +139,8 @@ func TestPodRootfsFromPodMatchesBoundPVWithMultipleCSIVolumes(t *testing.T) {
 	}
 	pvNames := func(ctx context.Context, podUID, namespace, pvcName string) (string, error) {
 		return map[string]string{
-			"sysdisk-claim": "pvc-11111111-2222-3333-4444-555555555555",
-			"data-claim":    "pvc-99999999-8888-7777-6666-555555555555",
+			"sysdisk-claim": testSysdiskPV,
+			"data-claim":    testDataPV,
 		}[pvcName], nil
 	}
 
@@ -142,28 +149,7 @@ func TestPodRootfsFromPodMatchesBoundPVWithMultipleCSIVolumes(t *testing.T) {
 }
 
 func TestPodRootfsFromPodFailsClosedOnUnboundPVC(t *testing.T) {
-	pod := &corev1.Pod{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      "gc-inst-2",
-			Namespace: "gpu-cloud",
-			UID:       types.UID("pod-uid-3"),
-			Annotations: map[string]string{
-				rootfs.AnnotationEnabled:   "true",
-				rootfs.AnnotationContainer: "gpu",
-				rootfs.AnnotationVolume:    "sysdisk",
-				rootfs.AnnotationPath:      "sysdisk/inst-2",
-			},
-		},
-		Spec: corev1.PodSpec{
-			Volumes: []corev1.Volume{{
-				Name: "sysdisk",
-				VolumeSource: corev1.VolumeSource{
-					PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: "sysdisk-claim"},
-				},
-			}},
-			Containers: []corev1.Container{{Name: "gpu"}},
-		},
-	}
+	pod := rootfsPodForTest("gpu-cloud", "gc-inst-2", "pod-uid-3")
 	pvNames := func(ctx context.Context, podUID, namespace, pvcName string) (string, error) {
 		return "", nil
 	}
@@ -194,9 +180,7 @@ func TestPodRootfsFromPodResolvesFreshBindingForRecreatedPVC(t *testing.T) {
 	requirePVCHostPath(t, oldRootfs, "sysdisk", oldPodMount)
 
 	// 同名 PVC 删除重建并换绑到 pv-b，新 Pod UID 不应命中旧 Pod 的缓存。
-	if _, err := client.CoreV1().PersistentVolumeClaims("gpu-cloud").Update(ctx, testSysdiskPVC("pvc-uid-b", "pv-b"), metav1.UpdateOptions{}); err != nil {
-		t.Fatalf("update pvc binding: %v", err)
-	}
+	updateTestSysdiskPVC(ctx, t, client, "pvc-uid-b", "pv-b")
 	newPod := rootfsPodForTest("gpu-cloud", "gc-inst-new", "pod-new")
 
 	// 只挂载了旧 PV 时，新 Pod 必须等待重试，不能把旧卷误判为系统盘。
@@ -211,13 +195,19 @@ func TestPodRootfsFromPodResolvesFreshBindingForRecreatedPVC(t *testing.T) {
 func mustMkdirAll(t *testing.T, dirs ...string) {
 	t.Helper()
 	for _, dir := range dirs {
-		if err := os.MkdirAll(dir, 0o755); err != nil {
+		if err := os.MkdirAll(dir, testDirMode); err != nil {
 			t.Fatal(err)
 		}
 	}
 }
 
-func mustPodRootfs(t *testing.T, ctx context.Context, pod *corev1.Pod, kubeletRoot string, pvNames rootfsd.PVNameResolver) rootfsd.PodRootfs {
+func mustPodRootfs(
+	t *testing.T,
+	ctx context.Context,
+	pod *corev1.Pod,
+	kubeletRoot string,
+	pvNames rootfsd.PVNameResolver,
+) rootfsd.PodRootfs {
 	t.Helper()
 	got, ok, err := PodRootfsFromPod(ctx, pod, kubeletRoot, pvNames)
 	if err != nil || !ok {

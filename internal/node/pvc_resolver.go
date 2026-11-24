@@ -45,10 +45,12 @@ type pvcEntry struct {
 	expires time.Time
 }
 
+const defaultPVCCacheTTL = 15 * time.Second
+
 func newPVCResolver(client kubernetes.Interface) *pvcResolver {
 	return &pvcResolver{
 		client:  client,
-		ttl:     15 * time.Second,
+		ttl:     defaultPVCCacheTTL,
 		entries: make(map[string]pvcEntry),
 	}
 }
