@@ -45,7 +45,10 @@ type pvcEntry struct {
 	expires time.Time
 }
 
-const defaultPVCCacheTTL = 15 * time.Second
+const (
+	defaultPVCCacheTTL = 15 * time.Second
+	pvcLookupTimeout   = 5 * time.Second
+)
 
 func newPVCResolver(client kubernetes.Interface) *pvcResolver {
 	return &pvcResolver{
@@ -66,7 +69,9 @@ func (r *pvcResolver) PVName(ctx context.Context, podUID, namespace, name string
 	if pvName, ok := r.cached(key); ok {
 		return pvName, nil
 	}
-	pvc, err := r.client.CoreV1().PersistentVolumeClaims(namespace).Get(ctx, name, metav1.GetOptions{})
+	lookupCtx, cancel := context.WithTimeout(ctx, pvcLookupTimeout)
+	defer cancel()
+	pvc, err := r.client.CoreV1().PersistentVolumeClaims(namespace).Get(lookupCtx, name, metav1.GetOptions{})
 	if err != nil {
 		return "", fmt.Errorf("get pvc %s/%s: %w", namespace, name, err)
 	}

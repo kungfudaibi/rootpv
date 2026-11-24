@@ -60,18 +60,29 @@ func newPodReconcilerClient() (kubernetes.Interface, bool) {
 	return client, true
 }
 
+const (
+	podReconcileInterval = 2 * time.Second
+	podReconcileTimeout  = 30 * time.Second
+)
+
 func (r *podReconciler) run(ctx context.Context, capabilities CapabilityOptions) {
-	ticker := time.NewTicker(2 * time.Second)
+	ticker := time.NewTicker(podReconcileInterval)
 	defer ticker.Stop()
 	for {
-		publishNodeCapabilities(ctx, r.client, r.nodeName, capabilities)
-		r.reconcilePods(ctx)
+		r.reconcileCycle(ctx, capabilities)
 		select {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
 		}
 	}
+}
+
+func (r *podReconciler) reconcileCycle(ctx context.Context, capabilities CapabilityOptions) {
+	cycleCtx, cancel := context.WithTimeout(ctx, podReconcileTimeout)
+	defer cancel()
+	publishNodeCapabilities(cycleCtx, r.client, r.nodeName, capabilities)
+	r.reconcilePods(cycleCtx)
 }
 
 func publishNodeCapabilities(
@@ -153,11 +164,11 @@ func markActiveRootfs(activeRootfsUIDs map[string]struct{}, pod *corev1.Pod, ena
 }
 
 func (r *podReconciler) podRootfs(ctx context.Context, pod *corev1.Pod, enabled bool) (rootfsd.PodRootfs, bool) {
-	var resolvePVName rootfsd.PVNameResolver
+	var resolvePV rootfsd.PVNameResolver
 	if r.pvNames != nil {
-		resolvePVName = r.pvNames.PVName
+		resolvePV = r.pvNames.PVName
 	}
-	podRootfs, ok, err := PodRootfsFromPod(ctx, pod, r.kubeletRoot, resolvePVName)
+	podRootfs, ok, err := PodRootfsFromPod(ctx, pod, r.kubeletRoot, resolvePV)
 	if err != nil {
 		if enabled {
 			log.Printf("pod %s/%s rootfs not ready: %v", pod.Namespace, pod.Name, err)
