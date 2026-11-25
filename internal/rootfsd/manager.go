@@ -823,67 +823,138 @@ func firstNonEmpty(values ...string) string {
 	return ""
 }
 
-func DiscoverPVCHostPath(kubeletRoot, podUID, volumeName, pvcName string) (string, error) {
+// PVNameResolver 返回 PVC 当前绑定的 PV 名。kubelet 的 CSI/local 卷目录以
+// PV 名命名（kubernetes.io~csi/<PV 名>），用它做精确匹配可以不受同 Pod
+// 其他 CSI 卷挂载时序的影响。podUID 用于让解析器按 Pod 生命周期隔离缓存。
+//
+// 当前只支持 CSI 与 local-volume 两种 PVC 后端；其他 PV 插件不在 RootPV
+// 存储支持范围内，解析到 PV 名后仍会按"尚未挂载"等待。
+type PVNameResolver func(ctx context.Context, podUID, namespace, pvcName string) (string, error)
+
+// DiscoverPVCHostPath 定位 PVC 在 kubelet 卷目录中的宿主路径。
+//
+// pvName 非空时只做确定性匹配：csi/local-volume 插件目录名即 PV 名，命中
+// kubernetes.io~csi/<PV 名> 或 kubernetes.io~local-volume/<PV 名>；未命中
+// 一律视为"尚未挂载"，避免多 CSI 卷 Pod 因挂载时序错配到其他卷。其他
+// PVC 后端不在支持范围内，同样返回"尚未挂载"。
+//
+// pvName 为空时（兼容无法解析 PV 名的旧调用）保留按卷名/PVC 名匹配，以及
+// 恰好只有一个 CSI 候选目录时的兜底。
+func DiscoverPVCHostPath(kubeletRoot, podUID, volumeName, pvcName, pvName string) (string, error) {
 	podVolumeRoot := filepath.Join(kubeletRoot, "pods", podUID, "volumes")
 	pluginDirs, err := os.ReadDir(podVolumeRoot)
 	if err != nil {
 		return "", fmt.Errorf("read pod volume root %s: %w", podVolumeRoot, err)
 	}
-	var candidates []string
-	var fallbackCandidates []string
-	for _, pluginDir := range pluginDirs {
-		matched, fallback := discoverPVCInPlugin(podVolumeRoot, pluginDir, volumeName, pvcName)
-		candidates = append(candidates, matched...)
-		fallbackCandidates = append(fallbackCandidates, fallback...)
-	}
-	if len(candidates) == 0 {
-		if len(fallbackCandidates) == 1 {
-			return fallbackCandidates[0], nil
-		}
-		if len(fallbackCandidates) > 1 {
-			return "", fmt.Errorf("found %d PVC volume candidates but could not uniquely match volume %q pvc %q", len(fallbackCandidates), volumeName, pvcName)
+	if pvName != "" {
+		if mountPath, ok := discoverPVCHostPathByPVName(podVolumeRoot, pluginDirs, pvName); ok {
+			return mountPath, nil
 		}
 		return "", errors.New("PVC host path is not mounted yet")
 	}
-	return candidates[0], nil
+	return discoverPVCHostPathByName(podVolumeRoot, pluginDirs, volumeName, pvcName)
 }
 
-func discoverPVCInPlugin(podVolumeRoot string, pluginDir os.DirEntry, volumeName, pvcName string) ([]string, []string) {
+func discoverPVCHostPathByPVName(podVolumeRoot string, pluginDirs []os.DirEntry, pvName string) (string, bool) {
+	for _, pluginDir := range pluginDirs {
+		if !isLikelyPVCPlugin(pluginDir.Name()) {
+			continue
+		}
+		for _, volume := range listedPVCVolumes(podVolumeRoot, pluginDir) {
+			if volume.name == pvName {
+				return volume.mountPath, true
+			}
+		}
+	}
+	return "", false
+}
+
+func discoverPVCHostPathByName(
+	podVolumeRoot string,
+	pluginDirs []os.DirEntry,
+	volumeName, pvcName string,
+) (string, error) {
+	candidates, fallbackCandidates := collectPVCVolumes(podVolumeRoot, pluginDirs, volumeName, pvcName)
+	return selectPVCMountPath(candidates, fallbackCandidates, volumeName, pvcName)
+}
+
+func collectPVCVolumes(
+	podVolumeRoot string,
+	pluginDirs []os.DirEntry,
+	volumeName, pvcName string,
+) (candidates, fallbackCandidates []string) {
+	for _, pluginDir := range pluginDirs {
+		likelyPVC := isLikelyPVCPlugin(pluginDir.Name())
+		for _, volume := range listedPVCVolumes(podVolumeRoot, pluginDir) {
+			if matchesVolumeName(volume.name, volumeName, pvcName) {
+				candidates = append(candidates, volume.mountPath)
+			}
+			if likelyPVC {
+				fallbackCandidates = append(fallbackCandidates, volume.mountPath)
+			}
+		}
+	}
+	return candidates, fallbackCandidates
+}
+
+func selectPVCMountPath(candidates, fallbackCandidates []string, volumeName, pvcName string) (string, error) {
+	if len(candidates) > 0 {
+		return candidates[0], nil
+	}
+	if len(fallbackCandidates) == 1 {
+		return fallbackCandidates[0], nil
+	}
+	if len(fallbackCandidates) > 1 {
+		return "", fmt.Errorf(
+			"found %d PVC volume candidates but could not uniquely match volume %q pvc %q",
+			len(fallbackCandidates), volumeName, pvcName,
+		)
+	}
+	return "", errors.New("PVC host path is not mounted yet")
+}
+
+// pvcVolume 是 kubelet Pod 卷目录下已挂载的卷候选。
+type pvcVolume struct {
+	name      string
+	mountPath string
+}
+
+func listedPVCVolumes(podVolumeRoot string, pluginDir os.DirEntry) []pvcVolume {
 	if !pluginDir.IsDir() {
-		return nil, nil
+		return nil
 	}
 	pluginPath := filepath.Join(podVolumeRoot, pluginDir.Name())
 	volumeDirs, err := os.ReadDir(pluginPath)
 	if err != nil {
-		return nil, nil
+		return nil
 	}
-	var matched, fallback []string
+	return mountedPVCVolumes(pluginDir.Name(), pluginPath, volumeDirs)
+}
+
+func mountedPVCVolumes(pluginName, pluginPath string, volumeDirs []os.DirEntry) []pvcVolume {
+	volumes := make([]pvcVolume, 0, len(volumeDirs))
 	for _, volumeDir := range volumeDirs {
 		if !volumeDir.IsDir() {
 			continue
 		}
-		path := filepath.Join(pluginPath, volumeDir.Name())
-		mountPath, mounted := pvcMountPath(path)
+		mountPath, mounted := pvcMountPath(pluginName, filepath.Join(pluginPath, volumeDir.Name()))
 		if !mounted {
 			continue
 		}
-		if isLikelyPVCPlugin(pluginDir.Name()) {
-			fallback = append(fallback, mountPath)
-		}
-		if matchesVolumeName(volumeDir.Name(), volumeName, pvcName) {
-			matched = append(matched, mountPath)
-		}
+		volumes = append(volumes, pvcVolume{name: volumeDir.Name(), mountPath: mountPath})
 	}
-	return matched, fallback
+	return volumes
 }
 
-func pvcMountPath(path string) (string, bool) {
-	mountPath := filepath.Join(path, "mount")
-	if isDirectory(mountPath) {
-		return mountPath, true
+// pvcMountPath 返回卷的实际挂载路径。CSI 卷的挂载点在 <PV 目录>/mount，
+// 只有 PV 目录而尚未出现 mount 子目录时仍是"未挂载"；local-volume 直接
+// 以 PV 目录作为挂载点，不能把用户数据里恰好名为 mount 的子目录当成挂载点。
+func pvcMountPath(pluginName, path string) (string, bool) {
+	if isLocalVolumePlugin(pluginName) {
+		return path, isDirectory(path)
 	}
-	if isDirectory(path) {
-		return path, true
+	if mountPath := filepath.Join(path, "mount"); isDirectory(mountPath) {
+		return mountPath, true
 	}
 	return "", false
 }
@@ -894,8 +965,11 @@ func isDirectory(path string) bool {
 }
 
 func isLikelyPVCPlugin(pluginName string) bool {
-	return strings.Contains(pluginName, "kubernetes.io~csi") ||
-		strings.Contains(pluginName, "kubernetes.io~local-volume")
+	return strings.Contains(pluginName, "kubernetes.io~csi") || isLocalVolumePlugin(pluginName)
+}
+
+func isLocalVolumePlugin(pluginName string) bool {
+	return strings.Contains(pluginName, "kubernetes.io~local-volume")
 }
 
 func matchesVolumeName(name, volumeName, pvcName string) bool {

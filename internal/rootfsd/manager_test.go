@@ -27,6 +27,14 @@ import (
 	"gitcode.com/openFuyao/rootpv/internal/rootfs"
 )
 
+const (
+	testDirMode  os.FileMode = 0o755
+	testFileMode os.FileMode = 0o644
+
+	testSysdiskPV = "pvc-11111111-2222-3333-4444-555555555555"
+	testDataPV    = "pvc-99999999-8888-7777-6666-555555555555"
+)
+
 func TestPreparePodCreatesAnchorRootfsDirsAndLock(t *testing.T) {
 	tmp := t.TempDir()
 	manager := NewManager(ManagerOptions{NodeName: "gpu-node-1"})
@@ -96,7 +104,7 @@ func TestRootfsPathLockIsRemovedAfterOperation(t *testing.T) {
 
 func TestPreparePodRefusesUnmountedPVCHostPath(t *testing.T) {
 	pvcHostPath := filepath.Join(t.TempDir(), "pods", "pod-uid-1", "volumes", "kubernetes.io~csi", "rootfs-pvc", "mount")
-	if err := os.MkdirAll(pvcHostPath, 0o755); err != nil {
+	if err := os.MkdirAll(pvcHostPath, testDirMode); err != nil {
 		t.Fatal(err)
 	}
 	manager := NewManager(ManagerOptions{NodeName: "gpu-node-1", MountInfoPath: emptyMountInfo(t)})
@@ -119,7 +127,7 @@ func TestPreparePodRefusesUnmountedPVCHostPath(t *testing.T) {
 
 func TestPreparePodAllowsMountedPVCHostPath(t *testing.T) {
 	pvcHostPath := filepath.Join(t.TempDir(), "pods", "pod-uid-1", "volumes", "kubernetes.io~csi", "rootfs-pvc", "mount")
-	if err := os.MkdirAll(pvcHostPath, 0o755); err != nil {
+	if err := os.MkdirAll(pvcHostPath, testDirMode); err != nil {
 		t.Fatal(err)
 	}
 	manager := NewManager(ManagerOptions{NodeName: "gpu-node-1", MountInfoPath: mountInfoForPath(t, pvcHostPath)})
@@ -138,7 +146,7 @@ func TestPreparePodAllowsMountedPVCHostPath(t *testing.T) {
 
 func TestFlatResolveRefusesUnmountedPVCHostPath(t *testing.T) {
 	pvcHostPath := filepath.Join(t.TempDir(), "pods", "pod-uid-1", "volumes", "kubernetes.io~csi", "rootfs-pvc", "mount")
-	if err := os.MkdirAll(pvcHostPath, 0o755); err != nil {
+	if err := os.MkdirAll(pvcHostPath, testDirMode); err != nil {
 		t.Fatal(err)
 	}
 	manager := NewManager(ManagerOptions{NodeName: "gpu-node-1", MountInfoPath: emptyMountInfo(t)})
@@ -161,7 +169,7 @@ func TestFlatResolveRefusesUnmountedPVCHostPath(t *testing.T) {
 
 func TestReleaseRootfsRefusesUnmountedPVCHostPath(t *testing.T) {
 	pvcHostPath := filepath.Join(t.TempDir(), "pods", "pod-uid-1", "volumes", "kubernetes.io~csi", "rootfs-pvc", "mount")
-	if err := os.MkdirAll(pvcHostPath, 0o755); err != nil {
+	if err := os.MkdirAll(pvcHostPath, testDirMode); err != nil {
 		t.Fatal(err)
 	}
 	manager := NewManager(ManagerOptions{NodeName: "gpu-node-1", MountInfoPath: emptyMountInfo(t)})
@@ -305,16 +313,16 @@ func TestResolveRootfsCleansWorkdirWithoutDeletingUpperdir(t *testing.T) {
 	pod := testPodRootfs(tmp)
 	upperFile := filepath.Join(tmp, "containers", "dev", "upper", "keep")
 	workFile := filepath.Join(tmp, "containers", "dev", "work", "remove")
-	if err := os.MkdirAll(filepath.Dir(upperFile), 0o755); err != nil {
+	if err := os.MkdirAll(filepath.Dir(upperFile), testDirMode); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.MkdirAll(filepath.Dir(workFile), 0o755); err != nil {
+	if err := os.MkdirAll(filepath.Dir(workFile), testDirMode); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(upperFile, []byte("keep"), 0o644); err != nil {
+	if err := os.WriteFile(upperFile, []byte("keep"), testFileMode); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(workFile, []byte("remove"), 0o644); err != nil {
+	if err := os.WriteFile(workFile, []byte("remove"), testFileMode); err != nil {
 		t.Fatal(err)
 	}
 
@@ -337,10 +345,10 @@ func TestPreparePodDoesNotCleanWorkdir(t *testing.T) {
 	manager := NewManager(ManagerOptions{NodeName: "gpu-node-1"})
 	pod := testPodRootfs(tmp)
 	workFile := filepath.Join(tmp, "containers", "dev", "work", "keep-during-reconcile")
-	if err := os.MkdirAll(filepath.Dir(workFile), 0o755); err != nil {
+	if err := os.MkdirAll(filepath.Dir(workFile), testDirMode); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(workFile, []byte("keep"), 0o644); err != nil {
+	if err := os.WriteFile(workFile, []byte("keep"), testFileMode); err != nil {
 		t.Fatal(err)
 	}
 
@@ -442,7 +450,7 @@ func TestResolveRootfsSerializesPreparationForSameRootfsPath(t *testing.T) {
 	}
 
 	workFile := filepath.Join(tmp, "containers", "dev", "work", "must-not-be-cleaned-yet")
-	if err := os.WriteFile(workFile, []byte("keep until first prepare completes"), 0o644); err != nil {
+	if err := os.WriteFile(workFile, []byte("keep until first prepare completes"), testFileMode); err != nil {
 		t.Fatal(err)
 	}
 
@@ -903,11 +911,11 @@ func TestResolveRootfsFallsBackForPrefixedImageUnpackWithoutIdentity(t *testing.
 func TestDiscoverPVCHostPathFindsKubeletVolumeMount(t *testing.T) {
 	tmp := t.TempDir()
 	mountPath := filepath.Join(tmp, "pods", "pod-uid-1", "volumes", "kubernetes.io~csi", "rootfs-pvc", "mount")
-	if err := os.MkdirAll(mountPath, 0o755); err != nil {
+	if err := os.MkdirAll(mountPath, testDirMode); err != nil {
 		t.Fatal(err)
 	}
 
-	got, err := DiscoverPVCHostPath(tmp, "pod-uid-1", "rootfs-pvc", "gpu-dev-rootfs-pvc")
+	got, err := DiscoverPVCHostPath(tmp, "pod-uid-1", "rootfs-pvc", "gpu-dev-rootfs-pvc", "")
 	if err != nil {
 		t.Fatalf("DiscoverPVCHostPath: %v", err)
 	}
@@ -919,11 +927,11 @@ func TestDiscoverPVCHostPathFindsKubeletVolumeMount(t *testing.T) {
 func TestDiscoverPVCHostPathFindsLocalPVVolumeDir(t *testing.T) {
 	tmp := t.TempDir()
 	volumePath := filepath.Join(tmp, "pods", "pod-uid-1", "volumes", "kubernetes.io~local-volume", "gpu-dev-rootfs-localpv")
-	if err := os.MkdirAll(volumePath, 0o755); err != nil {
+	if err := os.MkdirAll(volumePath, testDirMode); err != nil {
 		t.Fatal(err)
 	}
 
-	got, err := DiscoverPVCHostPath(tmp, "pod-uid-1", "rootfs-pvc", "gpu-dev-rootfs-pvc")
+	got, err := DiscoverPVCHostPath(tmp, "pod-uid-1", "rootfs-pvc", "gpu-dev-rootfs-pvc", "")
 	if err != nil {
 		t.Fatalf("DiscoverPVCHostPath: %v", err)
 	}
@@ -936,12 +944,12 @@ func TestDiscoverPVCHostPathReportsAmbiguousFallbackCandidates(t *testing.T) {
 	tmp := t.TempDir()
 	for _, name := range []string{"data-pvc", "logs-pvc"} {
 		mountPath := filepath.Join(tmp, "pods", "pod-uid-1", "volumes", "kubernetes.io~csi", name, "mount")
-		if err := os.MkdirAll(mountPath, 0o755); err != nil {
+		if err := os.MkdirAll(mountPath, testDirMode); err != nil {
 			t.Fatal(err)
 		}
 	}
 
-	_, err := DiscoverPVCHostPath(tmp, "pod-uid-1", "rootfs-pvc", "rootfs-claim")
+	_, err := DiscoverPVCHostPath(tmp, "pod-uid-1", "rootfs-pvc", "rootfs-claim", "")
 	if err == nil || !strings.Contains(err.Error(), "found 2 PVC volume candidates") {
 		t.Fatalf("expected ambiguous fallback error, got %v", err)
 	}
@@ -950,14 +958,134 @@ func TestDiscoverPVCHostPathReportsAmbiguousFallbackCandidates(t *testing.T) {
 func TestDiscoverPVCHostPathIgnoresNonPVCPluginFallbacks(t *testing.T) {
 	tmp := t.TempDir()
 	secretPath := filepath.Join(tmp, "pods", "pod-uid-1", "volumes", "kubernetes.io~secret", "rootfs-secret")
-	if err := os.MkdirAll(secretPath, 0o755); err != nil {
+	if err := os.MkdirAll(secretPath, testDirMode); err != nil {
 		t.Fatal(err)
 	}
 
-	_, err := DiscoverPVCHostPath(tmp, "pod-uid-1", "rootfs-pvc", "rootfs-claim")
+	_, err := DiscoverPVCHostPath(tmp, "pod-uid-1", "rootfs-pvc", "rootfs-claim", "")
 	if err == nil || !strings.Contains(err.Error(), "PVC host path is not mounted yet") {
 		t.Fatalf("expected not mounted error, got %v", err)
 	}
+}
+
+func TestDiscoverPVCHostPathPrefersBoundPVName(t *testing.T) {
+	tmp := t.TempDir()
+	sysdiskMount := csiMountPath(tmp, "pod-uid-1", testSysdiskPV)
+	dataMount := csiMountPath(tmp, "pod-uid-1", testDataPV)
+	for _, dir := range []string{sysdiskMount, dataMount} {
+		if err := os.MkdirAll(dir, testDirMode); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	got, err := DiscoverPVCHostPath(tmp, "pod-uid-1", "sysdisk-vol", "sysdisk-claim", testSysdiskPV)
+	if err != nil {
+		t.Fatalf("DiscoverPVCHostPath: %v", err)
+	}
+	if got != sysdiskMount {
+		t.Fatalf("expected bound PV mount, got %q want %q", got, sysdiskMount)
+	}
+}
+
+func TestDiscoverPVCHostPathWaitsForBoundPVMount(t *testing.T) {
+	tmp := t.TempDir()
+	dataMount := csiMountPath(tmp, "pod-uid-1", testDataPV)
+	if err := os.MkdirAll(dataMount, testDirMode); err != nil {
+		t.Fatal(err)
+	}
+
+	_, err := DiscoverPVCHostPath(tmp, "pod-uid-1", "sysdisk-vol", "sysdisk-claim", testSysdiskPV)
+	if err == nil || !strings.Contains(err.Error(), "PVC host path is not mounted yet") {
+		t.Fatalf("expected not mounted error while target PV is pending, got %v", err)
+	}
+}
+
+func TestDiscoverPVCHostPathWaitsForCSIMountSubdirectory(t *testing.T) {
+	tmp := t.TempDir()
+	// kubelet 会先创建 PV 目录，再创建并挂载 mount 子目录；只有 PV 目录时不能
+	// 把它当作已挂载的系统盘路径。
+	volumeDir := filepath.Join(tmp, "pods", "pod-uid-1", "volumes", "kubernetes.io~csi", "pv-a")
+	if err := os.MkdirAll(volumeDir, testDirMode); err != nil {
+		t.Fatal(err)
+	}
+
+	_, err := DiscoverPVCHostPath(tmp, "pod-uid-1", "sysdisk-vol", "sysdisk-claim", "pv-a")
+	if err == nil || !strings.Contains(err.Error(), "PVC host path is not mounted yet") {
+		t.Fatalf("expected CSI mount subdirectory to be required, got %v", err)
+	}
+}
+
+func TestDiscoverPVCHostPathFindsBoundLocalPVName(t *testing.T) {
+	tmp := t.TempDir()
+	localMount := filepath.Join(tmp, "pods", "pod-uid-1", "volumes", "kubernetes.io~local-volume", "local-pv")
+	if err := os.MkdirAll(localMount, testDirMode); err != nil {
+		t.Fatal(err)
+	}
+
+	got, err := DiscoverPVCHostPath(tmp, "pod-uid-1", "sysdisk-vol", "sysdisk-claim", "local-pv")
+	if err != nil {
+		t.Fatalf("DiscoverPVCHostPath: %v", err)
+	}
+	if got != localMount {
+		t.Fatalf("expected local PV mount %q, got %q", localMount, got)
+	}
+}
+
+func TestDiscoverPVCHostPathPrefersLocalPVRootOverNestedMountDir(t *testing.T) {
+	tmp := t.TempDir()
+	localMount := filepath.Join(tmp, "pods", "pod-uid-1", "volumes", "kubernetes.io~local-volume", "local-pv")
+	nestedMount := filepath.Join(localMount, "mount")
+	if err := os.MkdirAll(nestedMount, testDirMode); err != nil {
+		t.Fatal(err)
+	}
+
+	got, err := DiscoverPVCHostPath(tmp, "pod-uid-1", "sysdisk-vol", "sysdisk-claim", "local-pv")
+	if err != nil {
+		t.Fatalf("DiscoverPVCHostPath: %v", err)
+	}
+	if got != localMount {
+		t.Fatalf("expected local PV root %q, got %q", localMount, got)
+	}
+}
+
+func TestDiscoverPVCHostPathIgnoresNonPVCPluginForPVName(t *testing.T) {
+	tmp := t.TempDir()
+	secretPath := filepath.Join(tmp, "pods", "pod-uid-1", "volumes", "kubernetes.io~secret", "pv-a")
+	if err := os.MkdirAll(secretPath, testDirMode); err != nil {
+		t.Fatal(err)
+	}
+
+	_, err := DiscoverPVCHostPath(tmp, "pod-uid-1", "sysdisk-vol", "sysdisk-claim", "pv-a")
+	if err == nil || !strings.Contains(err.Error(), "PVC host path is not mounted yet") {
+		t.Fatalf("expected non-PVC plugin to be ignored, got %v", err)
+	}
+}
+
+func TestDiscoverPVCHostPathSkipsNonDirectoryVolumeEntry(t *testing.T) {
+	tmp := t.TempDir()
+	pluginDir := filepath.Join(tmp, "pods", "pod-uid-1", "volumes", "kubernetes.io~csi")
+	if err := os.MkdirAll(pluginDir, testDirMode); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(pluginDir, "pv-a"), []byte("not a volume dir"), testFileMode); err != nil {
+		t.Fatal(err)
+	}
+
+	_, err := DiscoverPVCHostPath(tmp, "pod-uid-1", "sysdisk-vol", "sysdisk-claim", "pv-a")
+	if err == nil || !strings.Contains(err.Error(), "PVC host path is not mounted yet") {
+		t.Fatalf("expected file entry to be ignored, got %v", err)
+	}
+}
+
+func TestDiscoverPVCHostPathReportsMissingPodVolumeRoot(t *testing.T) {
+	_, err := DiscoverPVCHostPath(t.TempDir(), "missing-pod", "sysdisk-vol", "sysdisk-claim", "pv-a")
+	if err == nil || !strings.Contains(err.Error(), "read pod volume root") {
+		t.Fatalf("expected missing pod volume root error, got %v", err)
+	}
+}
+
+func csiMountPath(kubeletRoot, podUID, pvName string) string {
+	return filepath.Join(kubeletRoot, "pods", podUID, "volumes", "kubernetes.io~csi", pvName, "mount")
 }
 
 func testPodRootfs(pvcHostPath string) PodRootfs {
@@ -1012,7 +1140,7 @@ func readCleanShutdown(t *testing.T, metaDir string) apiv1alpha1.CleanShutdownIn
 func emptyMountInfo(t *testing.T) string {
 	t.Helper()
 	path := filepath.Join(t.TempDir(), "mountinfo")
-	if err := os.WriteFile(path, nil, 0o644); err != nil {
+	if err := os.WriteFile(path, nil, testFileMode); err != nil {
 		t.Fatal(err)
 	}
 	return path
@@ -1022,7 +1150,7 @@ func mountInfoForPath(t *testing.T, path string) string {
 	t.Helper()
 	mountInfo := emptyMountInfo(t)
 	line := "36 25 0:32 / " + path + " rw,relatime - ext4 /dev/test rw\n"
-	if err := os.WriteFile(mountInfo, []byte(line), 0o644); err != nil {
+	if err := os.WriteFile(mountInfo, []byte(line), testFileMode); err != nil {
 		t.Fatal(err)
 	}
 	return mountInfo
