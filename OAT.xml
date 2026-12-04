@@ -30,6 +30,7 @@
             </filefilter>
             <filefilter name="binaryFileTypePolicyFilter" desc="Filters for binary file policies">
                 <filteritem type="filename" name="LICENSE"/>
+                <filteritem type="filepath" name="tests/e2e/results/figures/concurrency-localpv-2026-11-30.png" desc="Self-generated concurrency benchmark chart for documentation"/>
             </filefilter>
         </filefilterlist>
 
