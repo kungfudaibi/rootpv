@@ -117,6 +117,7 @@ Kata 性能基线仍待专门验证：两条路径都须使用同一原 QEMU Run
 | 组合 | 证据与范围 |
 | --- | --- |
 | Kubernetes v1.29 / containerd 2.1 / runc / 动态块 PVC | [功能](results/functional-2026-09-14.md)、[性能](results/performance-2026-09-14.md) |
+| Kubernetes v1.34.3（厂商构建）/ containerd 2.1.1 / runc / ext4 local PV | [并发创建与删除](results/concurrency-localpv-2026-11-30.md)：17 个工作节点、单节点 8–32 并发、集群最高 256 并发 |
 | 官方 containerd 多版本 / runc | [兼容性](results/compatibility-2026-09-14.md)；仅覆盖记录中的用例 |
 | Kubernetes v1.37.1 / 新域名 / runc + Kata QEMU / ext4 local PVC | [迁移后冒烟](results/domain-smoke-2026-10-14.md)：启动、重建、sidecar、准入与清理；不含完整兼容性矩阵 |
 | runc 恢复、互斥和升级 | [专项验证](results/special-validation-2026-09-15.md) |
