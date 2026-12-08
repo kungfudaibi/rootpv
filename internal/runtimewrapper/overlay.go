@@ -44,6 +44,8 @@ type FlatOverlayMountRequest struct {
 	MergedDir       string
 	ResolverOptions []string
 	MountLabel      string
+	FsUID           *int
+	FsGID           *int
 }
 
 type NormalUnmounter interface {

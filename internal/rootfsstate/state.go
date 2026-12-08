@@ -75,6 +75,8 @@ type State struct {
 	WorkDir              string          `json:"work_dir,omitempty"`
 	MetaDir              string          `json:"meta_dir,omitempty"`
 	MergedDir            string          `json:"merged_dir,omitempty"`
+	IdmapUpperDir        string          `json:"idmap_upper_dir,omitempty"`
+	IdmapLowerDir        string          `json:"idmap_lower_dir,omitempty"`
 	SourceMountPoint     string          `json:"source_mount_point,omitempty"`
 	LowerDirCount        int             `json:"lower_dir_count,omitempty"`
 	Wrapper              ProcessIdentity `json:"wrapper,omitempty"`

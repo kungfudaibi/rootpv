@@ -165,3 +165,26 @@ func flagLikelyHasNoValue(flag string) bool {
 func hasPrefix(value, prefix string) bool {
 	return len(value) >= len(prefix) && value[:len(prefix)] == prefix
 }
+
+func isStatelessProbeInvocation(args []string) bool {
+	for index := 0; index < len(args); {
+		arg := args[index]
+		switch arg {
+		case "features", "--version", "-v", "--help", "-h":
+			return true
+		}
+		if !hasPrefix(arg, "-") {
+			return false
+		}
+		if strings.Contains(arg, "=") || flagLikelyHasNoValue(arg) || arg == "--debug" {
+			index++
+			continue
+		}
+		if flagLikelyHasValue(arg) && index+1 < len(args) && !hasPrefix(args[index+1], "-") {
+			index += 2
+			continue
+		}
+		return false
+	}
+	return false
+}

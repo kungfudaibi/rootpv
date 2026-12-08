@@ -14,11 +14,13 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
 	"os/exec"
 	"syscall"
+	"time"
 
 	"gitcode.com/openFuyao/rootpv/internal/runtimewrapper"
 )
@@ -31,7 +33,9 @@ func main() {
 	}
 	wrapper := runtimewrapper.NewWrapper(cfg)
 	if err := wrapper.Run(context.Background(), os.Args[0], os.Args[1:], os.Environ()); err != nil {
-		fmt.Fprintf(os.Stderr, "rootfs-runtime-wrapper: %v\n", err)
+		msg := fmt.Sprintf("rootfs-runtime-wrapper: %v", err)
+		fmt.Fprintln(os.Stderr, msg)
+		writeRuntimeErrorLog(os.Args[1:], msg)
 		os.Exit(exitCode(err))
 	}
 }
@@ -47,4 +51,33 @@ func exitCode(err error) int {
 		}
 	}
 	return 1
+}
+
+func writeRuntimeErrorLog(args []string, msg string) {
+	var logPath string
+	for i := 0; i < len(args); i++ {
+		if args[i] == "--log" && i+1 < len(args) {
+			logPath = args[i+1]
+			break
+		}
+		if len(args[i]) > len("--log=") && args[i][:len("--log=")] == "--log=" {
+			logPath = args[i][len("--log="):]
+			break
+		}
+	}
+	if logPath == "" {
+		return
+	}
+	if _, err := os.Stat(logPath); err == nil {
+		return
+	}
+	entry, err := json.Marshal(map[string]string{
+		"level": "error",
+		"msg":   msg,
+		"time":  time.Now().UTC().Format(time.RFC3339),
+	})
+	if err != nil {
+		return
+	}
+	_ = os.WriteFile(logPath, append(entry, '\n'), 0o644)
 }

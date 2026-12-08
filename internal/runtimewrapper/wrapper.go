@@ -51,6 +51,7 @@ type Wrapper struct {
 	SnapshotSource     SnapshotSource
 	FlatMounter        FlatOverlayMounter
 	NormalUnmounter    NormalUnmounter
+	IdmapMounter       IdmapMounter
 	DelegateSupervisor DelegateSupervisor
 	CommandRunner      CommandRunner
 	RuntimeCleaner     RuntimeCleaner
@@ -90,6 +91,7 @@ type flatCreateTransaction struct {
 	originalRoot   specs.Root
 	specSaved      bool
 	mountAttempted bool
+	idmapAttempted bool
 }
 
 type nestedCreateRequest struct {
@@ -172,6 +174,7 @@ func NewWrapper(cfg Config) Wrapper {
 		Logger:             log.New(os.Stderr, "rootfs-runtime-wrapper: ", log.LstdFlags),
 		FlatMounter:        &SyscallFlatOverlayMounter{},
 		NormalUnmounter:    SyscallNormalUnmounter{},
+		IdmapMounter:       SyscallIdmapMounter{},
 		SnapshotSource:     NewSnapshotSource(cfg),
 		DelegateSupervisor: ProcessDelegateSupervisor{Stdout: os.Stdout, Stderr: os.Stderr},
 		CommandRunner:      ExecCommandRunner{Stdout: os.Stdout, Stderr: os.Stderr},
@@ -187,6 +190,9 @@ func NewWrapper(cfg Config) Wrapper {
 // Run 是 OCI runtime wrapper 的统一入口：根据命令阶段选择创建、清理或直接委托，
 // 并只在被 Pod 注解明确启用时将容器根目录改为持久化 Overlay。
 func (w Wrapper) Run(ctx context.Context, wrapperName string, args []string, env []string) error {
+	if runUsernsPauseIfRequested(args) {
+		return nil
+	}
 	if handled, err := w.runDelegateHelper(ctx, args, env); handled {
 		return err
 	}
@@ -352,7 +358,7 @@ func (w Wrapper) cleanupOnFailure(containerID string, cause error) error {
 // runCutover 使用节点生成的、不可变的 adapter registry 恢复原始 runtime，
 // 同时持久化委托信息，使后续 state/delete 命令无需重新依赖 OCI spec。
 func (w Wrapper) runCutover(ctx context.Context, wrapperName string, args, env []string) error {
-	if w.Config.RuntimeProvider == "cri-o" && len(args) == 1 && (args[0] == "--version" || args[0] == "features") {
+	if isStatelessProbeInvocation(args) {
 		registry, err := LoadAdapterRegistry(w.Config.RuntimeAdapterRegistry, RegistryOptions{AllowedDelegateDirs: w.Config.AllowedDelegateDirs})
 		if err != nil {
 			return err
@@ -582,6 +588,17 @@ func (w Wrapper) runFlatDelete(ctx context.Context, delegate string, args, env [
 	if err := w.UnmountVerifier.ConfirmUnmounted(state.MergedDir); err != nil {
 		return err
 	}
+	for _, idmapPath := range []string{state.IdmapUpperDir, state.IdmapLowerDir} {
+		if idmapPath == "" {
+			continue
+		}
+		if err := w.NormalUnmounter.UnmountNormal(idmapPath); err != nil {
+			return fmt.Errorf("normal unmount idmapped dir %q: %w", idmapPath, err)
+		}
+		if err := w.UnmountVerifier.ConfirmUnmounted(idmapPath); err != nil {
+			return err
+		}
+	}
 	if state.RuntimeType != config.RunscRuntimeType {
 		if err := w.CommandRunner.Run(ctx, delegate, args, env); err != nil {
 			return fmt.Errorf("delegate delete: %w", err)
@@ -787,22 +804,37 @@ func (t *flatCreateTransaction) restoreSpec() error {
 }
 
 func (t *flatCreateTransaction) unmountDuringRollback(previous error) error {
-	if !t.mountAttempted {
-		return previous
+	rollbackErr := previous
+	if t.mountAttempted {
+		if err := t.wrapper.NormalUnmounter.UnmountNormal(t.state.MergedDir); err != nil {
+			rollbackErr = errors.Join(rollbackErr, fmt.Errorf("normal unmount during rollback: %w", err))
+		} else if rollbackErr == nil {
+			if t.wrapper.UnmountVerifier == nil {
+				return fmt.Errorf("unmount verifier is required during rollback")
+			}
+			if err := t.wrapper.UnmountVerifier.ConfirmUnmounted(t.state.MergedDir); err != nil {
+				rollbackErr = fmt.Errorf("confirm rollback unmount: %w", err)
+			}
+		}
 	}
-	if err := t.wrapper.NormalUnmounter.UnmountNormal(t.state.MergedDir); err != nil {
-		return errors.Join(previous, fmt.Errorf("normal unmount during rollback: %w", err))
+	if t.idmapAttempted {
+		for _, idmapPath := range []string{t.state.IdmapUpperDir, t.state.IdmapLowerDir} {
+			if idmapPath == "" {
+				continue
+			}
+			if err := t.wrapper.NormalUnmounter.UnmountNormal(idmapPath); err != nil {
+				rollbackErr = errors.Join(rollbackErr, fmt.Errorf("normal unmount idmap %q during rollback: %w", idmapPath, err))
+			} else if rollbackErr == nil {
+				if t.wrapper.UnmountVerifier == nil {
+					return fmt.Errorf("unmount verifier is required during rollback")
+				}
+				if err := t.wrapper.UnmountVerifier.ConfirmUnmounted(idmapPath); err != nil {
+					rollbackErr = fmt.Errorf("confirm rollback idmap unmount %q: %w", idmapPath, err)
+				}
+			}
+		}
 	}
-	if previous != nil {
-		return previous
-	}
-	if t.wrapper.UnmountVerifier == nil {
-		return fmt.Errorf("unmount verifier is required during rollback")
-	}
-	if err := t.wrapper.UnmountVerifier.ConfirmUnmounted(t.state.MergedDir); err != nil {
-		return fmt.Errorf("confirm rollback unmount: %w", err)
-	}
-	return nil
+	return rollbackErr
 }
 
 func (t *flatCreateTransaction) releaseLease(previous error) error {
@@ -880,10 +912,57 @@ func (t *flatCreateTransaction) mountOverlay(validated SourceOverlay) error {
 	if err := t.wrapper.FlatMounter.Probe(t.response.UpperDir); err != nil {
 		return err
 	}
+	lowerDirs := SourceLowerDirs(validated)
+	upperDir := t.response.UpperDir
+	workDir := t.response.WorkDir
+	var fsUID, fsGID *int
+	if hasUserNamespaceMappings(t.create.spec) {
+		pvcRootDir := filepath.Dir(upperDir)
+		if pvcRootDir != filepath.Dir(workDir) {
+			return fmt.Errorf("idmap_mount_invalid: upperdir %q and workdir %q must share parent directory", upperDir, workDir)
+		}
+		if len(lowerDirs) == 0 {
+			return fmt.Errorf("idmap_mount_invalid: empty lowerdirs")
+		}
+		snapRoot := filepath.Dir(filepath.Dir(lowerDirs[0]))
+		rewrittenLowers := make([]string, len(lowerDirs))
+		idmapUpperDir := filepath.Join(t.wrapper.Config.RuntimeRoot, t.create.inv.ContainerID, "idmap-pvc")
+		idmapLowerDir := filepath.Join(t.wrapper.Config.RuntimeRoot, t.create.inv.ContainerID, "idmap-snaps")
+		for i, l := range lowerDirs {
+			rel, err := filepath.Rel(snapRoot, l)
+			if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
+				return fmt.Errorf("idmap_mount_invalid: lowerdir %q is outside snapshot root %q", l, snapRoot)
+			}
+			rewrittenLowers[i] = filepath.Join(idmapLowerDir, rel)
+		}
+		t.state.IdmapUpperDir = idmapUpperDir
+		t.state.IdmapLowerDir = idmapLowerDir
+		if err := t.saveState(); err != nil {
+			return err
+		}
+		t.idmapAttempted = true
+		pairs := []IdmapMountPair{
+			{SrcDir: pvcRootDir, DstDir: idmapUpperDir},
+			{SrcDir: snapRoot, DstDir: idmapLowerDir},
+		}
+		if err := t.wrapper.idmapMounter().MountIdmapped(pairs, t.create.spec.Linux.UIDMappings, t.create.spec.Linux.GIDMappings); err != nil {
+			return err
+		}
+		lowerDirs = rewrittenLowers
+		upperDir = filepath.Join(idmapUpperDir, filepath.Base(upperDir))
+		workDir = filepath.Join(idmapUpperDir, filepath.Base(workDir))
+		if u, ok := mappedHostIDForRoot(t.create.spec.Linux.UIDMappings); ok {
+			fsUID = &u
+		}
+		if g, ok := mappedHostIDForRoot(t.create.spec.Linux.GIDMappings); ok {
+			fsGID = &g
+		}
+	}
 	t.mountAttempted = true
 	return t.wrapper.FlatMounter.MountFlat(FlatOverlayMountRequest{
-		LowerDirs: SourceLowerDirs(validated), UpperDir: t.response.UpperDir, WorkDir: t.response.WorkDir,
+		LowerDirs: lowerDirs, UpperDir: upperDir, WorkDir: workDir,
 		MergedDir: t.state.MergedDir, ResolverOptions: t.response.MountOptions, MountLabel: t.create.resolve.MountLabel,
+		FsUID: fsUID, FsGID: fsGID,
 	})
 }
 
@@ -1110,4 +1189,20 @@ func (w Wrapper) stateStore() RuntimeStateStore {
 		return w.RuntimeStateStore
 	}
 	return FileRuntimeStateStore{}
+}
+
+func (w Wrapper) idmapMounter() IdmapMounter {
+	if w.IdmapMounter != nil {
+		return w.IdmapMounter
+	}
+	return SyscallIdmapMounter{ExecutablePath: w.ExecutablePath}
+}
+
+func mappedHostIDForRoot(mappings []specs.LinuxIDMapping) (int, bool) {
+	for _, m := range mappings {
+		if m.ContainerID == 0 && m.Size > 0 {
+			return int(m.HostID), true
+		}
+	}
+	return 0, false
 }

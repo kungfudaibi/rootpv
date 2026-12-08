@@ -467,6 +467,8 @@ type recordingFlatMounter struct {
 	merged          string
 	resolverOptions []string
 	mountLabel      string
+	fsUID           *int
+	fsGID           *int
 	probeErr        error
 	mountErr        error
 }
@@ -483,6 +485,8 @@ func (m *recordingFlatMounter) MountFlat(req FlatOverlayMountRequest) error {
 	m.merged = req.MergedDir
 	m.resolverOptions = append([]string(nil), req.ResolverOptions...)
 	m.mountLabel = req.MountLabel
+	m.fsUID = req.FsUID
+	m.fsGID = req.FsGID
 	return m.mountErr
 }
 

@@ -390,6 +390,14 @@ func (c NamespaceRecoveryCleaner) cleanupNamespace(ctx context.Context, state ro
 		if err := c.unmountRecoveredRoot(ctx, procRoot, state.MergedDir, holder); err != nil {
 			return err
 		}
+		for _, idmapPath := range []string{state.IdmapUpperDir, state.IdmapLowerDir} {
+			if idmapPath == "" {
+				continue
+			}
+			if err := c.unmountRecoveredRoot(ctx, procRoot, idmapPath, holder); err != nil {
+				return err
+			}
+		}
 	}
 	if state.RuntimeType == config.RunscRuntimeType {
 		present, err := processMountPresent(procRoot, 1, state.MergedDir)
@@ -398,6 +406,18 @@ func (c NamespaceRecoveryCleaner) cleanupNamespace(ctx context.Context, state ro
 		}
 		if present {
 			return fmt.Errorf("runsc host mount still present: %q", state.MergedDir)
+		}
+		for _, idmapPath := range []string{state.IdmapUpperDir, state.IdmapLowerDir} {
+			if idmapPath == "" {
+				continue
+			}
+			present, err := processMountPresent(procRoot, 1, idmapPath)
+			if err != nil {
+				return fmt.Errorf("inspect runsc idmap host mount: %w", err)
+			}
+			if present {
+				return fmt.Errorf("runsc idmap host mount still present: %q", idmapPath)
+			}
 		}
 		return nil
 	}

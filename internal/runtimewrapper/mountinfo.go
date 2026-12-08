@@ -70,6 +70,10 @@ func (v ProcUnmountVerifier) ConfirmUnmounted(target string) error {
 }
 
 func InspectAndValidateSourceOverlay(r io.Reader, target string, api SourceOverlay, allowedRoots []string) (SourceOverlay, error) {
+	return inspectAndValidateSourceOverlayWith(r, target, api, allowedRoots, sameDevInode)
+}
+
+func inspectAndValidateSourceOverlayWith(r io.Reader, target string, api SourceOverlay, allowedRoots []string, sameBackingDir func(a, b string) (bool, error)) (SourceOverlay, error) {
 	kernel, err := inspectOverlayMount(r, target)
 	if err != nil {
 		return SourceOverlay{}, err
@@ -83,15 +87,96 @@ func InspectAndValidateSourceOverlay(r io.Reader, target string, api SourceOverl
 			kernel.LowerDirs[i] = resolved
 		}
 	}
-	if !equalPaths(kernel.LowerDirs, api.LowerDirs) || filepath.Clean(kernel.UpperDir) != filepath.Clean(api.UpperDir) || filepath.Clean(kernel.WorkDir) != filepath.Clean(api.WorkDir) {
+	if filepath.Clean(kernel.UpperDir) != filepath.Clean(api.UpperDir) || filepath.Clean(kernel.WorkDir) != filepath.Clean(api.WorkDir) {
 		return SourceOverlay{}, fmt.Errorf("source_mount_api_mismatch: kernel lower=%v upper=%q work=%q, API lower=%v upper=%q work=%q",
 			kernel.LowerDirs, kernel.UpperDir, kernel.WorkDir, api.LowerDirs, api.UpperDir, api.WorkDir)
 	}
+	if equalPaths(kernel.LowerDirs, api.LowerDirs) {
+		if err := ValidateSourceOverlay(api, allowedRoots); err != nil {
+			return SourceOverlay{}, err
+		}
+		api.MountPoint = filepath.Clean(target)
+		return api, nil
+	}
+	// When hostUsers: false is enabled, containerd mounts lowerdirs through
+	// temporary idmapped bind mounts (/tmp/ovl-idmapped<digits>/<id>/fs) and
+	// unmounts them immediately after creating the overlay mount, while mountinfo
+	// still records the ephemeral paths. Keep the validated api.LowerDirs.
 	if err := ValidateSourceOverlay(api, allowedRoots); err != nil {
 		return SourceOverlay{}, err
 	}
+	if err := validateIdmappedLowerdirs(kernel.LowerDirs, api.LowerDirs, sameBackingDir); err != nil {
+		return SourceOverlay{}, fmt.Errorf("source_mount_api_mismatch: %w: kernel lower=%v API lower=%v", err, kernel.LowerDirs, api.LowerDirs)
+	}
 	api.MountPoint = filepath.Clean(target)
 	return api, nil
+}
+
+func validateIdmappedLowerdirs(kernelLowers, apiLowers []string, sameBackingDir func(a, b string) (bool, error)) error {
+	if len(kernelLowers) != len(apiLowers) {
+		return fmt.Errorf("lowerdir count mismatch (%d != %d)", len(kernelLowers), len(apiLowers))
+	}
+	if allSameBackingDir(kernelLowers, apiLowers, sameBackingDir) {
+		return nil
+	}
+	var commonPrefix string
+	for i := range kernelLowers {
+		kPath := filepath.Clean(kernelLowers[i])
+		aPath := filepath.Clean(apiLowers[i])
+		if !filepath.IsAbs(kPath) {
+			return fmt.Errorf("lowerdir %q is not absolute", kernelLowers[i])
+		}
+		prefix, rel, ok := splitContainerdIdmapLowerdir(kPath)
+		if !ok {
+			return fmt.Errorf("lowerdir %q is neither a matching backing mount nor a containerd idmap path", kPath)
+		}
+		if commonPrefix == "" {
+			commonPrefix = prefix
+		} else if prefix != commonPrefix {
+			return fmt.Errorf("lowerdir %q uses inconsistent idmap prefix %q != %q", kPath, prefix, commonPrefix)
+		}
+		wantRel := filepath.Join(filepath.Base(filepath.Dir(aPath)), filepath.Base(aPath))
+		if rel != wantRel {
+			return fmt.Errorf("lowerdir %q snapshot suffix %q != expected %q", kPath, rel, wantRel)
+		}
+	}
+	return nil
+}
+
+func allSameBackingDir(kernelLowers, apiLowers []string, sameBackingDir func(a, b string) (bool, error)) bool {
+	if sameBackingDir == nil {
+		return false
+	}
+	for i := range kernelLowers {
+		same, err := sameBackingDir(filepath.Clean(kernelLowers[i]), filepath.Clean(apiLowers[i]))
+		if err != nil || !same {
+			return false
+		}
+	}
+	return true
+}
+
+func splitContainerdIdmapLowerdir(path string) (prefix, rel string, ok bool) {
+	const marker = "/tmp/ovl-idmapped"
+	if !strings.HasPrefix(path, marker) {
+		return "", "", false
+	}
+	rest := path[len(marker):]
+	slash := strings.IndexByte(rest, '/')
+	if slash <= 0 {
+		return "", "", false
+	}
+	digits := rest[:slash]
+	for i := 0; i < len(digits); i++ {
+		if digits[i] < '0' || digits[i] > '9' {
+			return "", "", false
+		}
+	}
+	rel = rest[slash+1:]
+	if filepath.Dir(rel) == "." || strings.Contains(filepath.Dir(rel), "/") || filepath.Base(rel) == "" {
+		return "", "", false
+	}
+	return path[:len(marker)+slash], rel, true
 }
 
 // ValidateSourceOverlay validates trusted containerd snapshot paths before a shim mounts them.

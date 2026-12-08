@@ -18,10 +18,12 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"syscall"
 
 	"github.com/containerd/containerd/mount"
+	"golang.org/x/sys/unix"
 )
 
 func (SyscallOverlayMounter) MountOverlay(lower, upper, work, merged string, extraOptions []string) error {
@@ -66,11 +68,48 @@ func (m *SyscallFlatOverlayMounter) Probe(upperDir string) error {
 	})
 }
 
+const secbitNoSetuidFixup = 1 << 2
+
 func (m *SyscallFlatOverlayMounter) MountFlat(req FlatOverlayMountRequest) error {
 	if err := requireSameFilesystem(req.UpperDir, req.WorkDir); err != nil {
 		return err
 	}
-	return mountFlatOverlayWith(mountOverlay, req)
+	if req.FsUID == nil && req.FsGID == nil {
+		return mountFlatOverlayWith(mountOverlay, req)
+	}
+	return withLockedFsIdentity(req.FsUID, req.FsGID, func() error {
+		return mountFlatOverlayWith(mountOverlay, req)
+	})
+}
+
+func withLockedFsIdentity(fsUID, fsGID *int, fn func() error) error {
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+
+	origSec, err := unix.PrctlRetInt(unix.PR_GET_SECUREBITS, 0, 0, 0, 0)
+	if err != nil {
+		return fmt.Errorf("get securebits before flat overlay mount: %w", err)
+	}
+	if err := unix.Prctl(unix.PR_SET_SECUREBITS, uintptr(origSec|secbitNoSetuidFixup), 0, 0, 0); err != nil {
+		return fmt.Errorf("set SECBIT_NO_SETUID_FIXUP before flat overlay mount: %w", err)
+	}
+	defer func() {
+		_ = unix.Prctl(unix.PR_SET_SECUREBITS, uintptr(origSec), 0, 0, 0)
+	}()
+
+	if fsUID != nil {
+		if err := unix.Setfsuid(*fsUID); err != nil {
+			return fmt.Errorf("setfsuid(%d): %w", *fsUID, err)
+		}
+		defer func() { _ = unix.Setfsuid(0) }()
+	}
+	if fsGID != nil {
+		if err := unix.Setfsgid(*fsGID); err != nil {
+			return fmt.Errorf("setfsgid(%d): %w", *fsGID, err)
+		}
+		defer func() { _ = unix.Setfsgid(0) }()
+	}
+	return fn()
 }
 
 func (SyscallNormalUnmounter) UnmountNormal(path string) error {
